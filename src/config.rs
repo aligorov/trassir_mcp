@@ -7,7 +7,7 @@ use reqwest::Url;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio_postgres::{Config, IsolationLevel, NoTls, Row};
+use tokio_postgres::{Client, Config, IsolationLevel, NoTls, Row};
 use tracing::Level;
 
 const REGISTRY_DB: &str = "trassir_mcp";
@@ -35,10 +35,8 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    fn from_row(row: &Row) -> Result<Self> {
-        let id: String = row.try_get("id")?;
-        let raw_url: String = row.try_get("url")?;
-        let url = Url::parse(&raw_url).with_context(|| format!("Invalid HTTPS origin for {id}"))?;
+    pub(crate) fn normalize_origin(raw_url: &str) -> Result<String> {
+        let url = Url::parse(raw_url).map_err(|_| anyhow::anyhow!("Invalid HTTPS origin"))?;
         ensure!(
             url.scheme() == "https"
                 && url.host().is_some()
@@ -47,8 +45,16 @@ impl ServerConfig {
                 && url.query().is_none()
                 && url.fragment().is_none()
                 && url.path() == "/",
-            "Registry URL for {id} must be an HTTPS origin without credentials, path or query"
+            "Registry URL must be an HTTPS origin without credentials, path or query"
         );
+        Ok(url.origin().ascii_serialization())
+    }
+
+    pub(crate) fn from_row(row: &Row) -> Result<Self> {
+        let id: String = row.try_get("id")?;
+        let raw_url: String = row.try_get("url")?;
+        let url = Self::normalize_origin(&raw_url)
+            .with_context(|| format!("Invalid HTTPS origin for {id}"))?;
         let screenshot_profile = match row.try_get::<_, &str>("screenshot_profile")? {
             "dssl_query" => ScreenshotProfile::DsslQuery,
             "legacy_path" => ScreenshotProfile::LegacyPath,
@@ -58,7 +64,7 @@ impl ServerConfig {
         Ok(Self {
             id,
             name: row.try_get("name")?,
-            url: url.origin().ascii_serialization(),
+            url,
             username: row.try_get("username")?,
             password: row.try_get("password")?,
             sdk_password: row.try_get("sdk_password")?,
@@ -105,22 +111,27 @@ impl ConfigDb {
             .context("PostgreSQL registry read timed out")?
     }
 
-    async fn read_registry(&self) -> Result<RegistrySnapshot> {
+    pub(crate) async fn connect(&self, role: &'static str) -> Result<Client> {
         let mut options = Config::new();
         options
             .host_path(&self.socket_dir)
             .port(self.port)
             .dbname(REGISTRY_DB)
-            .user(REGISTRY_DB)
-            .application_name(REGISTRY_DB)
+            .user(role)
+            .application_name(role)
             .connect_timeout(LOAD_TIMEOUT);
-        let (mut client, connection) = options
+        let (client, connection) = options
             .connect(NoTls)
             .await
             .context("Cannot connect to the local PostgreSQL configuration registry")?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
+        Ok(client)
+    }
+
+    async fn read_registry(&self) -> Result<RegistrySnapshot> {
+        let mut client = self.connect(REGISTRY_DB).await?;
         let transaction = client
             .build_transaction()
             .read_only(true)

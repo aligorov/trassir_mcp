@@ -3,17 +3,20 @@ import argparse
 import base64
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import pwd
 import os
 import select
 import shutil
+import socket as sockets
 import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Thread
+import time
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -166,7 +169,7 @@ def https_fixture(tmp):
 
 
 @contextmanager
-def postgres(pg_bin, tmp):
+def postgres(pg_bin, tmp, *, admin_role=False):
     data = tmp / "pg"
     socket = tmp / "s"
     socket.mkdir(mode=0o700)
@@ -180,8 +183,13 @@ def postgres(pg_bin, tmp):
         f.write(f"\nlisten_addresses = ''\nunix_socket_directories = '{socket}'\nport = {PORT}\n")
     with (data / "pg_ident.conf").open("a") as f:
         f.write(f"\nmcp_e2e {owner} {ROLE}\n")
+        if admin_role:
+            f.write(f"mcp_e2e {owner} trassir_admin\n")
     hba = data / "pg_hba.conf"
-    hba.write_text(f"local {ROLE},events_fixture {ROLE} peer map=mcp_e2e\n" + hba.read_text())
+    rules = f"local {ROLE},events_fixture {ROLE} peer map=mcp_e2e\n"
+    if admin_role:
+        rules += f"local {ROLE} trassir_admin peer map=mcp_e2e\n"
+    hba.write_text(rules + hba.read_text())
     pg("pg_ctl", "-D", data, "-l", tmp / "postgres.log", "-w", "start")
     started = True
     def stop():
@@ -194,6 +202,8 @@ def postgres(pg_bin, tmp):
                   "-p", PORT, "-U", role, "-d", db, *args, input=text)
     try:
         sql("CREATE ROLE trassir_mcp LOGIN;", db="postgres")
+        if admin_role:
+            sql("CREATE ROLE trassir_admin LOGIN NOINHERIT;", db="postgres")
         sql("CREATE DATABASE trassir_mcp;", db="postgres")
         sql((ROOT / "migrations/001_registry.sql").read_text())
         privileges = sql("SELECT has_table_privilege(current_user, 'mcp_registry.servers', 'SELECT'), "
@@ -207,14 +217,103 @@ def postgres(pg_bin, tmp):
 
 
 def check_migrations(pg_bin):
-    for name in ("policy", "journal", "analytics"):
+    for name in ("policy", "journal", "analytics", "admin"):
         test = ROOT / f"tests/registry_{name}.sql"
         with TemporaryDirectory(prefix=f"tr-{name}-", dir="/tmp") as temporary:
-            with postgres(pg_bin, Path(temporary)) as (_, sql, _):
-                if name == "analytics":
+            with postgres(pg_bin, Path(temporary), admin_role=name == "admin") as (_, sql, _):
+                if name in ("analytics", "admin"):
                     sql((ROOT / "migrations/002_profiles_policy.sql").read_text())
                 sql("", args=("-q", "-f", test))
         print(f"OK: {test.name} in isolated PostgreSQL.", flush=True)
+
+
+def check_admin(binary, pg_bin):
+    with TemporaryDirectory(prefix="tr-web-", dir="/tmp") as temporary:
+        tmp = Path(temporary)
+        with postgres(pg_bin, tmp, admin_role=True) as (socket_dir, sql, _), https_fixture(tmp) as (fixture, cert):
+            sql((ROOT / "migrations/002_profiles_policy.sql").read_text())
+            sql((ROOT / "migrations/005_admin.sql").read_text())
+            with sockets.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                web_port = reservation.getsockname()[1]
+            origin = f"http://127.0.0.1:{web_port}"
+            db_args = ["--socket-dir", socket_dir, "--port", PORT]
+            token_args = [binary, "admin", "token", *db_args]
+
+            def request(method, path, payload=None, *, token=None, extra=None):
+                headers = {} if extra is None else dict(extra)
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                if payload is not None:
+                    headers["Content-Type"] = "application/json"
+                conn = HTTPConnection("127.0.0.1", web_port, timeout=15)
+                try:
+                    conn.request(method, path, json.dumps(payload) if payload is not None else None, headers)
+                    response = conn.getresponse()
+                    return response.status, dict(response.headers), response.read()
+                finally:
+                    conn.close()
+
+            with subprocess.Popen(
+                [binary, "admin", "serve", *db_args, "--listen", f"127.0.0.1:{web_port}",
+                 "--origin", origin],
+                cwd=tmp, env={}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ) as panel:
+                try:
+                    for _ in range(50):
+                        try:
+                            status, headers, page = request("GET", "/")
+                            break
+                        except ConnectionRefusedError:
+                            assert panel.poll() is None, "admin process stopped"
+                            time.sleep(0.1)
+                    else:
+                        raise AssertionError("admin panel did not start")
+                    assert status == 200 and b"TRASSIR MCP" in page
+                    assert "frame-ancestors 'none'" in headers["content-security-policy"]
+                    assert request("GET", "/app.css")[0] == request("GET", "/app.js")[0] == 200
+                    assert request("GET", "/api/servers")[0] == 401
+                    assert request("GET", "/", extra={"Host": "untrusted.invalid"})[0] == 403
+                    token = run(token_args, env={}).stdout.strip()
+                    assert len(token) == 43
+                    assert request("GET", "/api/servers", token=token, extra={"Origin": "http://untrusted.invalid"})[0] == 403
+                    servers = "/api/servers"
+                    row = {
+                        "id": "demo", "name": "Demo", "url": f"https://127.0.0.1:{fixture.server_port}",
+                        "username": "viewer", "password": FIXTURE_PASSWORD,
+                        "sdk_password": SDK_PASSWORD, "ca_pem": cert, "enabled": True,
+                        "read_only": True, "screenshot_profile": "dssl_query",
+                        "operations": ["list_servers", "check_server_health"],
+                    }
+                    assert request("POST", servers, row, token=token)[0] == 201
+                    assert request("POST", servers, row, token=token)[0] == 409
+                    status, _, body = request("GET", servers, token=token)
+                    assert status == 200
+                    public = json.loads(body)["servers"][0]
+                    assert public["id"] == "demo" and public["has_ca"] and public["has_sdk_password"]
+                    assert not ({"password", "sdk_password", "ca_pem"} & public.keys())
+                    assert FIXTURE_PASSWORD.encode() not in body and SDK_PASSWORD.encode() not in body
+                    node = servers + "/demo"
+                    edit = {key: value for key, value in row.items()
+                            if key not in {"id", "password", "sdk_password", "ca_pem", "operations"}}
+                    assert request("PATCH", node, {**edit, "url": "https://different.invalid"}, token=token)[0] == 400
+                    assert request("PATCH", node, {**edit, "ca_pem": "not-a-cert"}, token=token)[0] == 400
+                    assert request("PATCH", node, {**edit, "name": "Renamed", "enabled": False}, token=token)[0] == 200
+                    status, _, body = request("POST", node + "/check", {}, token=token)
+                    assert status == 200 and json.loads(body) == {"ok": True, "health": HEALTH}
+                    visible = sql("SELECT count(*) FROM mcp_registry.enabled_servers;", args=("-At",), role=ROLE)
+                    assert visible.stdout.strip() == "0"
+                    rotated = run(token_args, env={}).stdout.strip()
+                    assert request("GET", servers, token=token)[0] == 401
+                    assert request("PATCH", node, {**edit, "sdk_password": "", "ca_pem": ""}, token=rotated)[0] == 200
+                    status, _, body = request("GET", servers, token=rotated)
+                    public = json.loads(body)["servers"][0]
+                    assert status == 200 and public["enabled"] and not public["has_ca"] and not public["has_sdk_password"]
+                    assert public["operations"] == ["check_server_health", "list_servers"]
+                finally:
+                    panel.terminate()
+                    panel.wait(timeout=5)
+    print("OK: local web API, token rotation, connection edit, TLS health check and credential isolation.", flush=True)
 
 
 class Stdio:
@@ -606,4 +705,5 @@ if __name__ == "__main__":
         else:
             opts.pg_bin = Path("/opt/homebrew/opt/postgresql@16/bin")
     check_migrations(opts.pg_bin.resolve())
+    check_admin(opts.binary.resolve(), opts.pg_bin.resolve())
     check(opts.binary.resolve(), opts.pg_bin.resolve())

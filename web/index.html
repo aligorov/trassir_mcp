@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'"
+    />
+    <title>Реестр серверов · TRASSIR MCP</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">К содержимому</a>
+    <div class="shell">
+      <aside class="rail" aria-label="Панель управления">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>TRASSIR
+          <span>MCP</span>
+        </div>
+        <nav aria-label="Настройки">
+          <span class="nav-item" aria-current="page"
+            ><span class="stack-icon" aria-hidden="true"></span>Серверы</span
+          >
+        </nav>
+        <button class="signout" id="logout" type="button" hidden>Выйти</button>
+      </aside>
+      <main id="main" tabindex="-1">
+        <div class="workspace">
+          <div class="topline">
+            <span>Панель управления</span><span aria-hidden="true">/</span
+            ><strong>Реестр подключений</strong>
+          </div>
+          <noscript
+            ><p>
+              Для панели настроек включите JavaScript в браузере.
+            </p></noscript
+          >
+          <section id="login-view" aria-labelledby="login-title">
+            <div class="page-heading">
+              <h1 id="login-title">Вход в реестр</h1>
+              <p>
+                Введите токен администратора для управления подключениями
+                TRASSIR.
+              </p>
+            </div>
+            <div class="auth-card">
+              <form id="login-form" method="post" autocomplete="off">
+                <label for="token">Токен администратора</label>
+                <input
+                  id="token"
+                  type="password"
+                  required
+                  autocomplete="off"
+                  spellcheck="false"
+                  autocapitalize="none"
+                />
+                <p
+                  class="form-status"
+                  id="login-message"
+                  role="status"
+                  aria-live="polite"
+                ></p>
+                <button class="primary" id="login-submit" type="submit">
+                  Войти
+                </button>
+              </form>
+              <details class="token-help">
+                <summary>Как получить токен</summary>
+                <p>
+                  В каталоге проекта выполните команду. Она выпустит новый токен
+                  и отзовёт предыдущий.
+                </p>
+                <pre><code>docker compose exec -T admin trassir_mcp admin token --socket-dir /var/run/postgresql</code></pre>
+              </details>
+            </div>
+          </section>
+          <section id="registry-view" aria-labelledby="registry-title" hidden>
+            <div class="page-heading heading-row">
+              <div>
+                <h1 id="registry-title" tabindex="-1">Серверы</h1>
+                <p>Подключения TRASSIR VMS и права доступа MCP.</p>
+              </div>
+              <button class="primary" id="add" type="button">
+                <span aria-hidden="true">+</span> Добавить сервер
+              </button>
+            </div>
+            <p
+              class="form-status"
+              id="registry-message"
+              role="status"
+              aria-live="polite"
+            ></p>
+            <section class="panel" aria-labelledby="table-title">
+              <div class="panel-top">
+                <div class="panel-heading">
+                  <h2 id="table-title">Подключения</h2>
+                  <span
+                    class="counter"
+                    id="count"
+                    aria-label="Количество подключений"
+                    >0</span
+                  >
+                </div>
+                <button class="secondary" id="refresh" type="button">
+                  Обновить
+                </button>
+              </div>
+              <div
+                class="table-wrap"
+                id="table-wrap"
+                role="region"
+                aria-label="Таблица подключений"
+                tabindex="0"
+                hidden
+              >
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Сервер</th>
+                      <th scope="col">Адрес VMS</th>
+                      <th scope="col">Доступ MCP</th>
+                      <th scope="col">В реестре</th>
+                      <th scope="col">Действия</th>
+                    </tr>
+                  </thead>
+                  <tbody id="servers"></tbody>
+                </table>
+              </div>
+              <div class="empty" id="empty" hidden>
+                <span class="empty-mark" aria-hidden="true"
+                  ><span class="stack-icon"></span
+                ></span>
+                <h3>Подключений пока нет</h3>
+                <p>Добавьте адрес сервера и учётные данные VMS.</p>
+              </div>
+            </section>
+          </section>
+        </div>
+      </main>
+    </div>
+    <dialog id="editor" aria-labelledby="editor-title">
+      <form id="server-form" method="post" autocomplete="off">
+        <header class="dialog-head">
+          <h2 id="editor-title">Добавить сервер</h2>
+          <button class="close" id="close" type="button" aria-label="Закрыть">
+            ×
+          </button>
+        </header>
+        <div class="dialog-scroll">
+          <fieldset>
+            <legend>Подключение</legend>
+            <div class="grid">
+              <div>
+                <label for="server-name">Название</label
+                ><input id="server-name" required placeholder="Склад" />
+              </div>
+              <div>
+                <label for="server-id">Идентификатор</label
+                ><input
+                  id="server-id"
+                  required
+                  maxlength="128"
+                  placeholder="warehouse-01"
+                  autocomplete="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  aria-describedby="id-help"
+                />
+                <p class="hint" id="id-help">
+                  Латиница или цифры в начале, далее также точка, дефис и
+                  подчёркивание.
+                </p>
+              </div>
+              <div class="wide">
+                <label for="server-url">Адрес HTTPS</label
+                ><input
+                  id="server-url"
+                  type="url"
+                  required
+                  placeholder="https://vms.example.org:8080"
+                  autocapitalize="none"
+                  spellcheck="false"
+                />
+                <p class="hint">Укажите адрес без пути и параметров.</p>
+              </div>
+              <div>
+                <label for="username">Логин VMS</label
+                ><input
+                  id="username"
+                  required
+                  autocomplete="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                />
+              </div>
+              <div>
+                <label for="password">Пароль VMS</label
+                ><input
+                  id="password"
+                  type="password"
+                  autocomplete="new-password"
+                  aria-describedby="password-help"
+                />
+                <p class="hint" id="password-help"></p>
+              </div>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Режим работы</legend>
+            <div class="grid">
+              <label class="check"
+                ><input id="enabled" type="checkbox" checked />Включить сервер в
+                реестре</label
+              >
+              <label class="check"
+                ><input id="read-only" type="checkbox" checked />Только
+                чтение</label
+              >
+              <div class="wide">
+                <label for="screenshot-profile">Профиль скриншота</label
+                ><select id="screenshot-profile">
+                  <option value="dssl_query">DSSL · параметр channel</option>
+                  <option value="legacy_path">Legacy · GUID в пути</option>
+                  <option value="v2_bearer">SDK v2 · Bearer</option>
+                </select>
+              </div>
+            </div>
+          </fieldset>
+          <details class="form-section" id="access-details">
+            <summary>Права MCP на весь сервер</summary>
+            <div class="section-body">
+              <p class="hint">
+                Выберите операции для всего узла. Без выданных прав MCP не видит
+                новый сервер. Права на отдельные каналы настраиваются отдельно.
+              </p>
+              <div class="grant-grid" id="operations"></div>
+            </div>
+          </details>
+          <details class="form-section" id="extra-details">
+            <summary>Дополнительные параметры</summary>
+            <div class="section-body grid">
+              <div>
+                <label for="vms-build">Сборка VMS</label
+                ><input id="vms-build" />
+              </div>
+              <div>
+                <label for="vms-platform">Платформа VMS</label
+                ><input id="vms-platform" />
+              </div>
+              <div class="wide">
+                <label for="sdk-password">Пароль SDK</label
+                ><input
+                  id="sdk-password"
+                  type="password"
+                  autocomplete="new-password"
+                  aria-describedby="sdk-help"
+                />
+                <p class="hint" id="sdk-help"></p>
+                <label class="check clear" id="clear-sdk-label" hidden
+                  ><input id="clear-sdk" type="checkbox" />Удалить сохранённый
+                  пароль SDK</label
+                >
+              </div>
+              <div class="wide">
+                <label for="ca-pem"
+                  >Доверенный сертификат CA в формате PEM</label
+                ><textarea
+                  id="ca-pem"
+                  rows="4"
+                  spellcheck="false"
+                  autocapitalize="none"
+                  aria-describedby="ca-help"
+                ></textarea>
+                <p class="hint" id="ca-help"></p>
+                <label class="check clear" id="clear-ca-label" hidden
+                  ><input id="clear-ca" type="checkbox" />Удалить сохранённый
+                  сертификат CA</label
+                >
+              </div>
+            </div>
+          </details>
+        </div>
+        <footer class="dialog-foot">
+          <p
+            class="form-status"
+            id="editor-message"
+            role="status"
+            aria-live="polite"
+          ></p>
+          <div class="dialog-actions">
+            <button class="secondary" id="cancel" type="button">Отмена</button
+            ><button class="primary" id="save" type="submit">Сохранить</button>
+          </div>
+        </footer>
+      </form>
+    </dialog>
+  </body>
+</html>

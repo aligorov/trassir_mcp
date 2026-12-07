@@ -1,3 +1,4 @@
+mod admin;
 mod analytics;
 mod config;
 mod inventory;
@@ -66,7 +67,12 @@ impl Bootstrap {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let Some(bootstrap) = Bootstrap::parse(std::env::args_os().skip(1))? else {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "admin") {
+        args.next();
+        return admin::run(args).await;
+    }
+    let Some(bootstrap) = Bootstrap::parse(args)? else {
         println!("{USAGE}");
         return Ok(());
     };

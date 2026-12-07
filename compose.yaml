@@ -1,0 +1,54 @@
+x-app: &app
+  image: trassir_mcp:local
+  build:
+    context: .
+    target: app
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  volumes:
+    - pg-socket:/var/run/postgresql:ro
+  depends_on:
+    db:
+      condition: service_healthy
+
+services:
+  db:
+    build:
+      context: .
+      target: database
+    network_mode: none
+    restart: unless-stopped
+    stop_grace_period: 45s
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - pg-socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD", "gosu", "postgres", "pg_isready", "-q", "-h", "/var/run/postgresql", "-U", "postgres", "-d", "trassir_mcp"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  admin:
+    <<: *app
+    user: trassir_admin
+    command: ["admin", "serve", "--socket-dir", "/var/run/postgresql", "--listen", "0.0.0.0:8765"]
+    ports: ["127.0.0.1:8765:8765"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "nc", "-w", "1", "-z", "127.0.0.1", "8765"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+  mcp:
+    <<: *app
+    profiles: [tools]
+    user: trassir_mcp
+    command: ["--socket-dir", "/var/run/postgresql"]
+    stdin_open: true
+
+volumes:
+  pg-data:
+  pg-socket:
