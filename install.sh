@@ -259,18 +259,25 @@ resolve_repo() {
 
   if [[ "$ACTION" == "update" || ( "$ACTION" == "install" && "$remote_pipe" == true ) ]]; then
     if [[ -d "$REPO_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
-      if ! git -C "$REPO_DIR" remote get-url origin >/dev/null 2>&1; then
-        warn "Remote 'origin' не настроен — пропускаем git pull и собираем из локальных файлов."
-      elif [[ -n "$(git -C "$REPO_DIR" status --porcelain)" ]]; then
-        warn "В $REPO_DIR есть локальные незафиксированные изменения — пропускаем git pull и собираем из локального кода."
+      local git_base=(git -c "safe.directory=$REPO_DIR" -c core.fileMode=false -C "$REPO_DIR")
+      local remote_url
+      if ! remote_url="$("${git_base[@]}" remote get-url origin 2>&1)"; then
+        warn "Не удалось проверить remote 'origin' ($remote_url) — пропускаем git pull и собираем из локальных файлов."
+      elif [[ -n "$("${git_base[@]}" status --porcelain --untracked-files=no)" ]]; then
+        warn "В $REPO_DIR есть незафиксированные изменения отслеживаемых файлов — пропускаем git pull и собираем из локального кода."
+        "${git_base[@]}" status --short --untracked-files=no >&2 || true
       else
         info "Обновление репозитория в $REPO_DIR (ветка $BRANCH)..."
         local before_rev after_rev
-        before_rev="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
-        git -C "$REPO_DIR" fetch origin "$BRANCH"
-        git -C "$REPO_DIR" checkout "$BRANCH"
-        git -C "$REPO_DIR" pull --ff-only origin "$BRANCH"
-        after_rev="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
+        before_rev="$("${git_base[@]}" rev-parse HEAD 2>/dev/null || true)"
+        "${git_base[@]}" fetch --prune origin "$BRANCH"
+        if ! "${git_base[@]}" checkout "$BRANCH" 2>/dev/null; then
+          "${git_base[@]}" checkout -B "$BRANCH" FETCH_HEAD
+        fi
+        if ! "${git_base[@]}" pull --ff-only origin "$BRANCH"; then
+          die "Не удалось выполнить fast-forward обновление ветки '$BRANCH' (ветки разошлись или есть локальные коммиты)."
+        fi
+        after_rev="$("${git_base[@]}" rev-parse HEAD 2>/dev/null || true)"
         ok "Исходный код обновлён (${after_rev:0:7})"
         if [[ -n "$before_rev" && -n "$after_rev" && "$before_rev" != "$after_rev" \
               && "${TRASSIR_MCP_REEXEC:-0}" != "1" && -f "$REPO_DIR/install.sh" ]]; then
@@ -793,7 +800,7 @@ print_summary() {
   printf 'Каталог:       %s\n' "$REPO_DIR"
   if [[ -d "$REPO_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
     local cur_rev
-    cur_rev="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+    cur_rev="$(git -c "safe.directory=$REPO_DIR" -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || true)"
     [[ -n "$cur_rev" ]] && printf 'Версия (Git):  %s\n' "$cur_rev"
   fi
   printf 'Веб-админка:   http://%s:%s/\n' "$admin_host" "$ADMIN_PORT"
