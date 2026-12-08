@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ORIG_ARGS=("$@")
+
 # Скрипт установки и обновления TRASSIR MCP из Git-репозитория.
 # Поддерживает установку через Docker Compose (рекомендуется) и нативную сборку из исходников.
 
@@ -18,6 +20,7 @@ CREATE_ADMIN=true
 
 ADMIN_PORT="${TRASSIR_ADMIN_PORT:-8765}"
 ADMIN_BIND="${TRASSIR_ADMIN_BIND:-0.0.0.0}"
+ADMIN_ORIGIN="${TRASSIR_ADMIN_ORIGIN:-}"
 MCP_PORT="${TRASSIR_MCP_PORT:-8766}"
 MCP_BIND="${TRASSIR_MCP_BIND:-0.0.0.0}"
 PORTS_EXPLICIT=false
@@ -262,10 +265,19 @@ resolve_repo() {
         warn "В $REPO_DIR есть локальные незафиксированные изменения — пропускаем git pull и собираем из локального кода."
       else
         info "Обновление репозитория в $REPO_DIR (ветка $BRANCH)..."
+        local before_rev after_rev
+        before_rev="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
         git -C "$REPO_DIR" fetch origin "$BRANCH"
         git -C "$REPO_DIR" checkout "$BRANCH"
         git -C "$REPO_DIR" pull --ff-only origin "$BRANCH"
-        ok "Исходный код обновлён"
+        after_rev="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
+        ok "Исходный код обновлён (${after_rev:0:7})"
+        if [[ -n "$before_rev" && -n "$after_rev" && "$before_rev" != "$after_rev" \
+              && "${TRASSIR_MCP_REEXEC:-0}" != "1" && -f "$REPO_DIR/install.sh" ]]; then
+          info "Обновлён install.sh в Git — перезапуск обновлённого скрипта..."
+          export TRASSIR_MCP_REEXEC=1
+          exec bash "$REPO_DIR/install.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+        fi
       fi
     else
       warn "$REPO_DIR не является git-репозиторием — пропускаем git pull"
@@ -390,11 +402,12 @@ resolve_admin_password() {
 
 write_compose_env() {
   local env_file="$REPO_DIR/.env"
+  local effective_origin="${ADMIN_ORIGIN:-http://127.0.0.1:${ADMIN_PORT}}"
   cat > "$env_file" <<EOF
 COMPOSE_PROJECT_NAME=trassir_mcp
 TRASSIR_ADMIN_BIND=${ADMIN_BIND}
 TRASSIR_ADMIN_PORT=${ADMIN_PORT}
-TRASSIR_ADMIN_ORIGIN=http://127.0.0.1:${ADMIN_PORT}
+TRASSIR_ADMIN_ORIGIN=${effective_origin}
 TRASSIR_MCP_BIND=${MCP_BIND}
 TRASSIR_MCP_PORT=${MCP_PORT}
 EOF
@@ -413,12 +426,19 @@ install_docker() {
   docker compose version >/dev/null 2>&1 || die "Не найден плагин docker compose."
   docker info >/dev/null 2>&1 || die "Демон Docker не запущен. Запустите Docker и повторите попытку."
 
-  if [[ ! -f "$REPO_DIR/.env" || "$PORTS_EXPLICIT" == true ]] || ! grep -q '^TRASSIR_ADMIN_BIND=' "$REPO_DIR/.env"; then
+  if [[ ! -f "$REPO_DIR/.env" || "$PORTS_EXPLICIT" == true ]] \
+     || ! grep -q '^TRASSIR_ADMIN_BIND=' "$REPO_DIR/.env"; then
     if [[ -f "$REPO_DIR/.env" && "$PORTS_EXPLICIT" == false ]]; then
-      local cur_ap cur_mp
-      cur_ap="$(grep '^TRASSIR_ADMIN_PORT=' "$REPO_DIR/.env" | cut -d= -f2 || true)"
-      cur_mp="$(grep '^TRASSIR_MCP_PORT=' "$REPO_DIR/.env" | cut -d= -f2 || true)"
+      local cur_ab cur_ap cur_ao cur_mb cur_mp
+      cur_ab="$(grep '^TRASSIR_ADMIN_BIND=' "$REPO_DIR/.env" | cut -d= -f2- || true)"
+      cur_ap="$(grep '^TRASSIR_ADMIN_PORT=' "$REPO_DIR/.env" | cut -d= -f2- || true)"
+      cur_ao="$(grep '^TRASSIR_ADMIN_ORIGIN=' "$REPO_DIR/.env" | cut -d= -f2- || true)"
+      cur_mb="$(grep '^TRASSIR_MCP_BIND=' "$REPO_DIR/.env" | cut -d= -f2- || true)"
+      cur_mp="$(grep '^TRASSIR_MCP_PORT=' "$REPO_DIR/.env" | cut -d= -f2- || true)"
+      [[ -n "$cur_ab" ]] && ADMIN_BIND="$cur_ab"
       [[ "$cur_ap" =~ ^[0-9]+$ ]] && ADMIN_PORT="$cur_ap"
+      [[ -n "$cur_ao" ]] && ADMIN_ORIGIN="$cur_ao"
+      [[ -n "$cur_mb" ]] && MCP_BIND="$cur_mb"
       [[ "$cur_mp" =~ ^[0-9]+$ ]] && MCP_PORT="$cur_mp"
     fi
     write_compose_env
@@ -428,7 +448,11 @@ install_docker() {
   compose build db admin mcp-http
 
   info "Запуск контейнеров и ожидание готовности PostgreSQL и миграций..."
-  compose up -d --wait db admin mcp-http
+  local up_args=(up -d --wait)
+  if [[ "$ACTION" == "update" ]]; then
+    up_args+=(--force-recreate)
+  fi
+  compose "${up_args[@]}" db admin mcp-http
 
   if [[ "$CREATE_ADMIN" == true ]]; then
     info "Настройка учётной записи администратора '$ADMIN_USER' ($ADMIN_ROLE)..."
@@ -547,7 +571,7 @@ SQL
     run_as_pg_owner "$pg_user" "${psql_base[@]}" -d trassir_mcp -v filename="$mig" -v digest="$digest" -f "$tmp_sql"
   done
   rm -f "$tmp_sql"
-  ok "Все миграции PostgreSQL применены (до 011)"
+  ok "Все миграции PostgreSQL применены (до ${MIGRATIONS[${#MIGRATIONS[@]}-1]})"
 }
 
 sha256_file() {
@@ -616,8 +640,9 @@ WantedBy=multi-user.target
 EOF
 
   run_priv systemctl daemon-reload
-  run_priv systemctl enable --now trassir-mcp-admin.service trassir-mcp-http.service
-  ok "Systemd-сервисы запущены"
+  run_priv systemctl enable trassir-mcp-admin.service trassir-mcp-http.service
+  run_priv systemctl restart trassir-mcp-admin.service trassir-mcp-http.service
+  ok "Systemd-сервисы перезапущены"
 }
 
 install_native() {
@@ -682,6 +707,18 @@ install_native() {
   if [[ "$USE_SYSTEMD" == true ]]; then
     install_systemd_units "$target_bin" "$PG_SOCKET_DIR"
     verify_http
+  elif [[ "$ACTION" == "update" && "$OS_NAME" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+    local restarted_any=false
+    for unit in trassir-mcp-admin.service trassir-mcp-http.service; do
+      if [[ -f "/etc/systemd/system/$unit" ]] || systemctl cat "$unit" >/dev/null 2>&1; then
+        info "Перезапуск systemd-сервиса $unit..."
+        run_priv systemctl restart "$unit"
+        restarted_any=true
+      fi
+    done
+    if [[ "$restarted_any" == true ]]; then
+      verify_http
+    fi
   fi
 
   print_summary "native" "$target_bin"
@@ -752,8 +789,13 @@ print_summary() {
   mcp_host="$([[ "$MCP_BIND" == "0.0.0.0" ]] && echo "$host_ip" || echo "$MCP_BIND")"
 
   printf '\n%s============================================================%s\n' "$C_GREEN" "$C_RESET"
-  printf '%sTRASSIR MCP успешно установлен (%s)%s\n' "$C_BOLD" "$deployed_mode" "$C_RESET"
+  printf '%sTRASSIR MCP успешно %s (%s)%s\n' "$C_BOLD" "$([[ "$ACTION" == "update" ]] && echo "обновлён" || echo "установлен")" "$deployed_mode" "$C_RESET"
   printf 'Каталог:       %s\n' "$REPO_DIR"
+  if [[ -d "$REPO_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
+    local cur_rev
+    cur_rev="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+    [[ -n "$cur_rev" ]] && printf 'Версия (Git):  %s\n' "$cur_rev"
+  fi
   printf 'Веб-админка:   http://%s:%s/\n' "$admin_host" "$ADMIN_PORT"
   printf 'HTTP MCP:      http://%s:%s/mcp\n' "$mcp_host" "$MCP_PORT"
   printf 'OpenAPI (RU):  http://%s:%s/openapi.json\n' "$mcp_host" "$MCP_PORT"
