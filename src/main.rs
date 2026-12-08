@@ -1,6 +1,7 @@
 mod admin;
 mod admin_routes;
 mod analytics;
+mod cache;
 mod config;
 mod config_backup;
 mod http_mcp;
@@ -10,6 +11,7 @@ mod openapi;
 mod policy;
 mod reference;
 mod registry;
+mod scheduler;
 mod telegram;
 mod trassir;
 

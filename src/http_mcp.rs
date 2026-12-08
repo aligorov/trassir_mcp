@@ -1,5 +1,5 @@
 use crate::{
-    mcp::{McpTokenDigest, TrassirMcpServer},
+    mcp::{McpCacheBypass, McpTokenDigest, TrassirMcpServer},
     policy::{extract_bearer_token, hash_mcp_token},
     registry::Registry,
 };
@@ -206,8 +206,20 @@ async fn require_bearer(
         Ok(d) => d,
         Err(resp) => return resp,
     };
+    let bypass = header_requests_fresh(request.headers());
     request.extensions_mut().insert(McpTokenDigest(digest));
+    request.extensions_mut().insert(McpCacheBypass(bypass));
     next.run(request).await
+}
+
+fn header_requests_fresh(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let lower = v.to_ascii_lowercase();
+            lower.contains("no-cache") || lower.contains("no-store")
+        })
 }
 
 async fn healthz() -> Json<Value> {
@@ -247,6 +259,7 @@ async fn get_openapi(State(state): State<HttpMcpState>, headers: HeaderMap) -> R
 async fn call_rest_tool(
     State(state): State<HttpMcpState>,
     Extension(token): Extension<McpTokenDigest>,
+    Extension(cache_bypass): Extension<McpCacheBypass>,
     Path(tool_name): Path<String>,
     body: std::result::Result<Option<Json<Value>>, JsonRejection>,
 ) -> Response {
@@ -272,7 +285,7 @@ async fn call_rest_tool(
 
     match state
         .mcp
-        .call_tool_rest(tool_name.clone(), args, token.0)
+        .call_tool_rest(tool_name.clone(), args, token.0, cache_bypass.0)
         .await
     {
         Ok(res) => {

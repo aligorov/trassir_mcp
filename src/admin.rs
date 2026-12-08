@@ -8,7 +8,7 @@ use crate::{
     mcp::TrassirMcpServer,
     openapi::build_admin_openapi_spec,
     policy::Operation,
-    trassir::TrassirManager,
+    scheduler::{list_poll_statuses, CheckServerError, SchedulerHandle, ServerPollStatusDto},
 };
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
@@ -25,15 +25,8 @@ use reqwest::{Certificate, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap, ffi::OsString, future::Future, net::SocketAddr, path::PathBuf, sync::Arc,
-    time::Duration,
-};
-use tokio::{
-    net::TcpListener,
-    sync::Mutex,
-    time::{timeout, Instant},
-};
+use std::{ffi::OsString, future::Future, net::SocketAddr, path::PathBuf, time::Duration};
+use tokio::{net::TcpListener, time::timeout};
 use tokio_postgres::{Client, Row};
 
 pub(crate) const ROLE: &str = "trassir_admin";
@@ -57,7 +50,7 @@ pub(crate) struct Panel {
     pub host: String,
     pub origin: String,
     pub allow_any_host: bool,
-    pub last_check: Arc<Mutex<Option<Instant>>>,
+    pub scheduler: SchedulerHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,7 +294,8 @@ pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
         .await
         .context("Cannot bind admin HTTP address")?;
     eprintln!("TRASSIR MCP admin panel: {origin} (allow_any_host={allow_any_host})");
-    admin_routes::spawn_vms_telegram_poller(db.clone());
+    let scheduler = SchedulerHandle::new(db.clone());
+    scheduler.spawn_background();
     axum::serve(
         listener,
         router(Panel {
@@ -309,7 +303,7 @@ pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
             host,
             origin,
             allow_any_host,
-            last_check: Arc::default(),
+            scheduler,
         }),
     )
     .with_graceful_shutdown(crate::shutdown_signal())
@@ -880,12 +874,19 @@ struct ServerSummary {
     has_sdk_password: bool,
     has_ca: bool,
     operations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poll_status: Option<ServerPollStatusDto>,
 }
 
 impl ServerSummary {
-    fn read(row: Row) -> Result<Self, tokio_postgres::Error> {
+    fn read(
+        row: Row,
+        statuses: &std::collections::HashMap<String, ServerPollStatusDto>,
+    ) -> Result<Self, tokio_postgres::Error> {
+        let id: String = row.try_get("id")?;
+        let poll_status = statuses.get(&id).cloned();
         Ok(Self {
-            id: row.try_get("id")?,
+            id,
             name: row.try_get("name")?,
             url: ServerConfig::normalize_origin(row.try_get("url")?).unwrap_or_default(),
             username: row.try_get("username")?,
@@ -898,17 +899,19 @@ impl ServerSummary {
             has_sdk_password: row.try_get("has_sdk_password")?,
             has_ca: row.try_get("has_ca")?,
             operations: row.try_get("operations")?,
+            poll_status,
         })
     }
 }
 
 async fn list_servers(State(panel): State<Panel>) -> Result<Json<Value>, ApiError> {
     let servers = database(&panel.db, |client| async move {
-        client
+        let rows = client
             .query("SELECT * FROM mcp_admin.list_servers() ORDER BY id", &[])
-            .await?
-            .into_iter()
-            .map(ServerSummary::read)
+            .await?;
+        let statuses = list_poll_statuses(&client).await;
+        rows.into_iter()
+            .map(|r| ServerSummary::read(r, &statuses))
             .collect::<Result<Vec<_>, _>>()
     })
     .await?;
@@ -1087,35 +1090,27 @@ async fn check_server(
     })
     .await?
     .ok_or(NOT_FOUND)?;
-    let invalid = ApiError(
-        StatusCode::BAD_REQUEST,
-        "Проверьте сохранённый адрес HTTPS и сертификат CA.",
-    );
-    let server = ServerConfig::from_row(&row).map_err(|_| invalid)?;
-    let manager =
-        TrassirManager::new(HashMap::from([(id.clone(), server)])).map_err(|_| invalid)?;
-    let busy = ApiError(
-        StatusCode::TOO_MANY_REQUESTS,
-        "Подождите несколько секунд перед повторной проверкой.",
-    );
-    let mut last_check = panel.last_check.try_lock().map_err(|_| busy)?;
-    if last_check.is_some_and(|last| last.elapsed() < Duration::from_secs(5)) {
-        return Err(busy);
-    }
-    *last_check = Some(Instant::now());
-    let health = timeout(Duration::from_secs(12), manager.health(&id))
+    let health = panel
+        .scheduler
+        .check_server_health_persistent(&id, &row)
         .await
-        .map_err(|_| {
-            ApiError(
+        .map_err(|err| match err {
+            CheckServerError::Busy => ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Подождите несколько секунд перед повторной проверкой.",
+            ),
+            CheckServerError::InvalidConfig => ApiError(
+                StatusCode::BAD_REQUEST,
+                "Проверьте сохранённый адрес HTTPS и сертификат CA.",
+            ),
+            CheckServerError::Timeout => ApiError(
                 StatusCode::GATEWAY_TIMEOUT,
                 "Регистратор не ответил вовремя.",
-            )
-        })?
-        .map_err(|_| {
-            ApiError(
+            ),
+            CheckServerError::Upstream => ApiError(
                 StatusCode::BAD_GATEWAY,
                 "Проверка VMS не прошла. Проверьте доступность, TLS, логин и права SDK.",
-            )
+            ),
         })?;
     Ok(Json(json!({"ok":true,"health":health})))
 }
@@ -1181,7 +1176,7 @@ mod tests {
             host: "127.0.0.1:8765".into(),
             origin: "http://127.0.0.1:8765".into(),
             allow_any_host: false,
-            last_check: Arc::default(),
+            scheduler: SchedulerHandle::new(db),
         };
         assert!(guard_allows(
             &strict,

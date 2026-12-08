@@ -2,28 +2,25 @@ use crate::{
     admin::{
         database, extract_admin_bearer, generate_session_token, hash_password, record_audit,
         require_superadmin, require_writer, verify_password, AdminRole, ApiError, Panel, Principal,
-        DB_UNAVAILABLE, ROLE, SESSION_TOKEN_PREFIX, UNAUTHORIZED,
+        DB_UNAVAILABLE, NOT_FOUND, SESSION_TOKEN_PREFIX, UNAUTHORIZED,
     },
-    config::ServerConfig,
+    config::now_unix_secs,
     policy::generate_mcp_token,
-    telegram::{
-        build_telegram_client, format_vms_event_message, mask_bot_token, send_telegram_message,
-        TelegramRule,
+    scheduler::{
+        compute_next_run_epoch, parse_scheduler_job_row, schema_installed, RegistrySnapshotMeta,
+        SchedulerRun, VmsConfigSnapshotMeta, ALLOWED_ACTION_KINDS,
     },
-    trassir::TrassirManager,
+    telegram::{build_telegram_client, mask_bot_token, send_telegram_message, TelegramRule},
 };
 use axum::{
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     routing::{get, patch, post},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
-use tokio::time::{sleep, timeout};
 use tokio_postgres::Row;
 
 const SESSION_TTL_SECS: i32 = 43_200;
@@ -56,6 +53,26 @@ pub(crate) fn protected_routes() -> Router<Panel> {
             patch(update_admin_user).delete(delete_admin_user),
         )
         .route("/api/audit", get(list_audit_events))
+        .route(
+            "/api/scheduler/jobs",
+            get(list_scheduler_jobs).post(create_scheduler_job),
+        )
+        .route(
+            "/api/scheduler/jobs/{id}",
+            patch(update_scheduler_job).delete(delete_scheduler_job),
+        )
+        .route("/api/scheduler/jobs/{id}/run", post(run_scheduler_job))
+        .route("/api/scheduler/runs", get(list_scheduler_runs))
+        .route("/api/scheduler/snapshots/vms", get(list_vms_snapshots))
+        .route("/api/scheduler/snapshots/vms/{id}", get(get_vms_snapshot))
+        .route(
+            "/api/scheduler/snapshots/registry",
+            get(list_registry_snapshots),
+        )
+        .route(
+            "/api/scheduler/snapshots/registry/{id}",
+            get(get_registry_snapshot),
+        )
 }
 
 // --- Auth & Admin Users ----------------------------------------------------------------
@@ -1079,173 +1096,414 @@ async fn list_audit_events(State(panel): State<Panel>) -> Result<Json<Value>, Ap
     Ok(Json(json!({ "events": events })))
 }
 
-// --- Background VMS Event Poller for Telegram ------------------------------------------
+// --- Scheduler & Snapshots --------------------------------------------------------------
 
-pub(crate) fn spawn_vms_telegram_poller(db: crate::config::ConfigDb) {
-    let Ok(tg_client) = build_telegram_client() else {
-        return;
-    };
-    tokio::spawn(async move {
-        let mut last_ts: HashMap<String, String> = HashMap::new();
-        loop {
-            let interval_secs = poll_cycle_tick(&db, &tg_client, &mut last_ts).await;
-            sleep(Duration::from_secs(interval_secs)).await;
-        }
-    });
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpsertSchedulerJobInput {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    action_kind: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    schedule_kind: String,
+    #[serde(default)]
+    interval_secs: Option<i32>,
+    #[serde(default)]
+    cron_expr: Option<String>,
+    #[serde(default)]
+    tz_offset_mins: Option<i32>,
+    #[serde(default)]
+    server_ids: Option<Vec<String>>,
+    #[serde(default)]
+    params: Option<Value>,
+    #[serde(default)]
+    cooldown_secs: Option<i32>,
+    #[serde(default)]
+    timeout_secs: Option<i32>,
+    #[serde(default = "default_true")]
+    notify_telegram: bool,
+    #[serde(default)]
+    telegram_chat_id: Option<String>,
+    #[serde(default)]
+    telegram_thread_id: Option<i64>,
 }
 
-async fn poll_cycle_tick(
-    db: &crate::config::ConfigDb,
-    tg_client: &reqwest::Client,
-    last_ts: &mut HashMap<String, String>,
-) -> u64 {
-    let Ok(Ok(pg)) = timeout(Duration::from_secs(4), db.connect(ROLE)).await else {
-        return 15;
-    };
-    let Ok(has_row) = pg
-        .query_one(
-            "SELECT pg_catalog.to_regprocedure('mcp_admin.telegram_bot_secret()') IS NOT NULL",
-            &[],
+fn default_true() -> bool {
+    true
+}
+
+fn query_param<'a>(uri: &'a Uri, key: &str) -> Option<&'a str> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key && !v.is_empty()).then_some(v)
+    })
+}
+
+fn query_limit(uri: &Uri, default: i32, max: i32) -> i32 {
+    query_param(uri, "limit")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(default)
+        .clamp(1, max)
+}
+
+fn validate_scheduler_input(
+    input: &UpsertSchedulerJobInput,
+) -> Result<(i64, String, i32), ApiError> {
+    let name = input.name.trim();
+    if name.is_empty() || name.len() > 128 || name.chars().any(|c| c.is_control()) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Название задачи должно быть непустым и не длиннее 128 символов.",
+        ));
+    }
+    if !ALLOWED_ACTION_KINDS.contains(&input.action_kind.as_str()) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Неподдерживаемый тип задачи планировщика.",
+        ));
+    }
+    let tz_offset_mins = input.tz_offset_mins.unwrap_or(180).clamp(-720, 840);
+    let next_epoch = compute_next_run_epoch(
+        &input.schedule_kind,
+        input.interval_secs,
+        input.cron_expr.as_deref(),
+        tz_offset_mins,
+        now_unix_secs(),
+    )
+    .map_err(|_| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "Проверьте расписание (interval_secs >= 5 или корректное 5-польное cron-выражение).",
         )
-        .await
-    else {
-        return 15;
-    };
-    if !has_row.try_get::<_, bool>(0).unwrap_or(false) {
-        return 15;
+    })?;
+    let params_val = input.params.clone().unwrap_or_else(|| json!({}));
+    if !params_val.is_object() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Поле params должно быть JSON-объектом.",
+        ));
     }
-    let Ok(Some(row)) = pg
-        .query_opt("SELECT * FROM mcp_admin.telegram_bot_secret()", &[])
-        .await
-    else {
-        return 15;
-    };
-    let enabled: bool = row.get("enabled");
-    let notify_vms: bool = row.get("notify_vms_events");
-    let bot_token: Option<String> = row.get("bot_token");
-    let chat_id: Option<String> = row.get("default_chat_id");
-    let default_thread: Option<i64> = row.get("default_thread_id");
-    let vms_thread: Option<i64> = row.get("vms_thread_id");
-    let vms_types: Vec<String> = row.get("vms_event_types");
-    let cfg_secs: i32 = row.get("vms_poll_interval_secs");
-    let interval_secs = u64::try_from(cfg_secs.clamp(5, 300)).unwrap_or(15);
-
-    if enabled && notify_vms {
-        if let (Some(tok), Some(chat)) = (
-            bot_token.as_deref().filter(|s| !s.is_empty()),
-            chat_id.as_deref().filter(|s| !s.is_empty()),
-        ) {
-            let thread = vms_thread.or(default_thread);
-            poll_servers_once(db, &pg, tg_client, tok, chat, thread, &vms_types, last_ts).await;
-        }
-    }
-    interval_secs
+    Ok((next_epoch, params_val.to_string(), tz_offset_mins))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn poll_servers_once(
-    db: &crate::config::ConfigDb,
-    pg: &tokio_postgres::Client,
-    tg_client: &reqwest::Client,
-    bot_token: &str,
-    chat_id: &str,
-    thread_id: Option<i64>,
-    vms_types: &[String],
-    last_ts: &mut HashMap<String, String>,
-) {
-    let Ok(server_rows) = pg
-        .query("SELECT id FROM mcp_admin.list_servers()", &[])
-        .await
-    else {
-        return;
-    };
-    let mut configs = HashMap::new();
-    for srow in server_rows {
-        let id: String = srow.get("id");
-        if let Ok(Some(crow)) = pg
-            .query_opt("SELECT * FROM mcp_admin.connection($1)", &[&id])
-            .await
-        {
-            if let Ok(cfg) = ServerConfig::from_row(&crow) {
-                if cfg.sdk_password.is_some() {
-                    if let Ok(enabled) = crow.try_get::<_, bool>("enabled") {
-                        if enabled {
-                            configs.insert(id, cfg);
-                        }
-                    }
-                }
-            }
-        }
+async fn ensure_scheduler_schema(panel: &Panel) -> Result<(), ApiError> {
+    let ready = database(&panel.db, |client| async move {
+        Ok(schema_installed(&client).await)
+    })
+    .await?;
+    if !ready {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Миграция планировщика 012 еще не применена к базе данных.",
+        ));
     }
-    if configs.is_empty() {
-        return;
-    }
-    let Ok(manager) = TrassirManager::new(configs.clone()) else {
-        return;
-    };
-    let filters: HashSet<String> = vms_types.iter().map(|s| s.to_lowercase()).collect();
+    Ok(())
+}
 
-    for (id, cfg) in &configs {
-        let Ok(Ok(events)) = timeout(Duration::from_secs(6), manager.recent_events(id)).await
-        else {
-            continue;
-        };
-        let newest = events
+async fn list_scheduler_jobs(State(panel): State<Panel>) -> Result<Json<Value>, ApiError> {
+    let (schema_ready, jobs) = database(&panel.db, |client| async move {
+        if !schema_installed(&client).await {
+            return Ok((false, Vec::new()));
+        }
+        let rows = client
+            .query("SELECT * FROM mcp_admin.list_scheduler_jobs()", &[])
+            .await?;
+        let jobs = rows
             .iter()
-            .filter_map(|e| e.get("timestamp").and_then(Value::as_str))
-            .max()
-            .map(str::to_owned);
-        let Some(prev_ts) = last_ts.get(id).cloned() else {
-            if let Some(ts) = newest {
-                last_ts.insert(id.clone(), ts);
-            }
-            continue;
-        };
-        for ev in &events {
-            let Some(ts) = ev.get("timestamp").and_then(Value::as_str) else {
-                continue;
-            };
-            if ts <= prev_ts.as_str() {
-                continue;
-            }
-            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
-            let lower = ev_type.to_lowercase();
-            let matches = filters.is_empty() || filters.iter().any(|f| lower.contains(f.as_str()));
-            if !matches {
-                continue;
-            }
-            let text = format_vms_event_message(
-                id,
-                &cfg.name,
-                ev_type,
-                ev.get("origin").and_then(Value::as_str),
-                ev.get("username").and_then(Value::as_str),
-                ev.get("ip_address").and_then(Value::as_str),
-                Some(ts),
-            );
-            let status = if send_telegram_message(tg_client, bot_token, chat_id, thread_id, &text)
-                .await
-                .is_ok()
-            {
-                "ok"
-            } else {
-                "error"
-            };
-            record_audit(
-                db,
-                "vms-poller",
-                "telegram",
-                "vms_event",
-                id,
-                status,
-                ev_type,
+            .map(parse_scheduler_job_row)
+            .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
+        Ok((true, jobs))
+    })
+    .await?;
+    Ok(Json(json!({ "schema_ready": schema_ready, "jobs": jobs })))
+}
+
+async fn save_scheduler_job_inner(
+    panel: &Panel,
+    principal: &Principal,
+    id: Option<String>,
+    input: UpsertSchedulerJobInput,
+) -> Result<String, ApiError> {
+    require_writer(principal)?;
+    let (next_epoch, params_json, tz_offset_mins) = validate_scheduler_input(&input)?;
+    ensure_scheduler_schema(panel).await?;
+    let is_create = id.is_none();
+    let job_name = input.name.trim().to_owned();
+    let action_kind = input.action_kind.clone();
+    let saved_id = database(&panel.db, |client| {
+        let id = id.clone();
+        let name = job_name.clone();
+        let desc = input.description.clone().unwrap_or_default();
+        let action_kind = input.action_kind.clone();
+        let schedule_kind = input.schedule_kind.clone();
+        let cron_expr = input.cron_expr.clone();
+        let server_ids = input.server_ids.clone().unwrap_or_default();
+        let params_json = params_json.clone();
+        let cooldown_secs = input.cooldown_secs.unwrap_or(300).clamp(0, 86_400);
+        let timeout_secs = input.timeout_secs.unwrap_or(60).clamp(5, 600);
+        let tg_chat = input.telegram_chat_id.clone();
+        async move {
+            let row = client
+                .query_one(
+                    "SELECT mcp_admin.upsert_scheduler_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+                    &[
+                        &id,
+                        &name,
+                        &desc,
+                        &action_kind,
+                        &input.enabled,
+                        &schedule_kind,
+                        &input.interval_secs,
+                        &cron_expr,
+                        &tz_offset_mins,
+                        &server_ids,
+                        &params_json,
+                        &cooldown_secs,
+                        &timeout_secs,
+                        &input.notify_telegram,
+                        &tg_chat,
+                        &input.telegram_thread_id,
+                        &next_epoch,
+                    ],
+                )
+                .await?;
+            row.try_get::<_, String>(0)
+        }
+    })
+    .await?;
+
+    panel.scheduler.wake();
+    record_audit(
+        &panel.db,
+        &principal.username,
+        "scheduler",
+        if is_create { "create" } else { "update" },
+        &saved_id,
+        "ok",
+        &format!("{job_name} ({action_kind})"),
+    )
+    .await;
+    Ok(saved_id)
+}
+
+async fn create_scheduler_job(
+    State(panel): State<Panel>,
+    Extension(principal): Extension<Principal>,
+    Json(input): Json<UpsertSchedulerJobInput>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let id = save_scheduler_job_inner(&panel, &principal, None, input).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
+}
+
+async fn update_scheduler_job(
+    State(panel): State<Panel>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(input): Json<UpsertSchedulerJobInput>,
+) -> Result<Json<Value>, ApiError> {
+    let saved = save_scheduler_job_inner(&panel, &principal, Some(id), input).await?;
+    Ok(Json(json!({ "id": saved, "updated": true })))
+}
+
+async fn delete_scheduler_job(
+    State(panel): State<Panel>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_writer(&principal)?;
+    ensure_scheduler_schema(&panel).await?;
+    let jid = id.clone();
+    database(&panel.db, |client| async move {
+        client
+            .execute("SELECT mcp_admin.delete_scheduler_job($1)", &[&jid])
+            .await
+    })
+    .await?;
+    record_audit(
+        &panel.db,
+        &principal.username,
+        "scheduler",
+        "delete",
+        &id,
+        "ok",
+        "",
+    )
+    .await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn run_scheduler_job(
+    State(panel): State<Panel>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_writer(&principal)?;
+    ensure_scheduler_schema(&panel).await?;
+    let outcome = panel.scheduler.run_job_now(&id).await.map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("не найдена") || msg.contains("уже выполняется") {
+            ApiError(
+                StatusCode::CONFLICT,
+                "Задача уже выполняется или не найдена.",
             )
-            .await;
+        } else {
+            ApiError(
+                StatusCode::BAD_GATEWAY,
+                "Не удалось выполнить задачу планировщика.",
+            )
         }
-        if let Some(ts) = newest {
-            if ts > prev_ts {
-                last_ts.insert(id.clone(), ts);
+    })?;
+    Ok(Json(json!(outcome)))
+}
+
+async fn list_scheduler_runs(
+    State(panel): State<Panel>,
+    uri: Uri,
+) -> Result<Json<Value>, ApiError> {
+    let limit = query_limit(&uri, 50, 300);
+    let job_id_param = query_param(&uri, "job_id").map(str::to_owned);
+    let runs = database(&panel.db, |client| {
+        let job_id = job_id_param.clone();
+        async move {
+            if !schema_installed(&client).await {
+                return Ok(Vec::new());
             }
+            let rows = client
+                .query(
+                    "SELECT * FROM mcp_admin.list_scheduler_runs($1, $2)",
+                    &[&job_id, &limit],
+                )
+                .await?;
+            rows.into_iter()
+                .map(|r| {
+                    let details_raw: String = r.try_get("details_json")?;
+                    Ok(SchedulerRun {
+                        id: r.try_get("id")?,
+                        job_id: r.try_get("job_id")?,
+                        job_name: r.try_get("job_name")?,
+                        action_kind: r.try_get("action_kind")?,
+                        trigger_kind: r.try_get("trigger_kind")?,
+                        started_at: r.try_get("started_at")?,
+                        finished_at: r.try_get("finished_at")?,
+                        status: r.try_get("status")?,
+                        summary: r.try_get("summary")?,
+                        details: serde_json::from_str(&details_raw).unwrap_or_else(|_| json!({})),
+                        duration_ms: r.try_get("duration_ms")?,
+                    })
+                })
+                .collect::<Result<Vec<_>, tokio_postgres::Error>>()
         }
-    }
+    })
+    .await?;
+    Ok(Json(json!({ "runs": runs })))
+}
+
+async fn list_vms_snapshots(State(panel): State<Panel>, uri: Uri) -> Result<Json<Value>, ApiError> {
+    let limit = query_limit(&uri, 30, 200);
+    let server_id_param = query_param(&uri, "server_id").map(str::to_owned);
+    let snapshots = database(&panel.db, |client| {
+        let server_id = server_id_param.clone();
+        async move {
+            if !schema_installed(&client).await {
+                return Ok(Vec::new());
+            }
+            client
+                .query(
+                    "SELECT * FROM mcp_admin.list_vms_config_snapshots($1, $2)",
+                    &[&server_id, &limit],
+                )
+                .await?
+                .into_iter()
+                .map(|r| {
+                    Ok(VmsConfigSnapshotMeta {
+                        id: r.try_get("id")?,
+                        server_id: r.try_get("server_id")?,
+                        sha256_hex: r.try_get("sha256_hex")?,
+                        diff_summary: r.try_get("diff_summary")?,
+                        created_at: r.try_get("created_at")?,
+                        size_bytes: r.try_get("size_bytes")?,
+                    })
+                })
+                .collect::<Result<Vec<_>, tokio_postgres::Error>>()
+        }
+    })
+    .await?;
+    Ok(Json(json!({ "snapshots": snapshots })))
+}
+
+async fn get_vms_snapshot(
+    State(panel): State<Panel>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let raw = database(&panel.db, |client| {
+        let sid = id.clone();
+        async move {
+            if !schema_installed(&client).await {
+                return Ok(None);
+            }
+            Ok(client
+                .query_opt("SELECT mcp_admin.get_vms_config_snapshot($1)", &[&sid])
+                .await?
+                .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten()))
+        }
+    })
+    .await?
+    .ok_or(NOT_FOUND)?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| DB_UNAVAILABLE)?;
+    Ok(Json(parsed))
+}
+
+async fn list_registry_snapshots(
+    State(panel): State<Panel>,
+    uri: Uri,
+) -> Result<Json<Value>, ApiError> {
+    let limit = query_limit(&uri, 20, 100);
+    let snapshots = database(&panel.db, |client| async move {
+        if !schema_installed(&client).await {
+            return Ok(Vec::new());
+        }
+        client
+            .query(
+                "SELECT * FROM mcp_admin.list_registry_snapshots($1)",
+                &[&limit],
+            )
+            .await?
+            .into_iter()
+            .map(|r| {
+                Ok(RegistrySnapshotMeta {
+                    id: r.try_get("id")?,
+                    sha256_hex: r.try_get("sha256_hex")?,
+                    includes_secrets: r.try_get("includes_secrets")?,
+                    created_at: r.try_get("created_at")?,
+                    size_bytes: r.try_get("size_bytes")?,
+                })
+            })
+            .collect::<Result<Vec<_>, tokio_postgres::Error>>()
+    })
+    .await?;
+    Ok(Json(json!({ "snapshots": snapshots })))
+}
+
+async fn get_registry_snapshot(
+    State(panel): State<Panel>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let raw = database(&panel.db, |client| {
+        let sid = id.clone();
+        async move {
+            if !schema_installed(&client).await {
+                return Ok(None);
+            }
+            Ok(client
+                .query_opt("SELECT mcp_admin.get_registry_snapshot($1)", &[&sid])
+                .await?
+                .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten()))
+        }
+    })
+    .await?
+    .ok_or(NOT_FOUND)?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| DB_UNAVAILABLE)?;
+    Ok(Json(parsed))
 }

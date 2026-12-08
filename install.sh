@@ -44,6 +44,7 @@ MIGRATIONS=(
   "009_user_audit.sql"
   "010_tokens_admin_telegram.sql"
   "011_config_backup_and_vms_tools.sql"
+  "012_poll_cache_and_scheduler.sql"
 )
 
 if [[ -t 1 ]]; then

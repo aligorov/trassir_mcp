@@ -10,10 +10,12 @@ const tokenDialog = byId("token-dialog");
 const secretDialog = byId("secret-dialog");
 const tgRuleDialog = byId("tg-rule-dialog");
 const adminUserDialog = byId("admin-user-dialog");
+const schedDialog = byId("sched-dialog");
 
 const TAB_TITLES = {
   servers: "Серверы TRASSIR VMS",
   tokens: "Токены доступа к MCP",
+  scheduler: "Планировщик и снимки",
   telegram: "Уведомления в Telegram",
   admins: "Администраторы панели",
   audit: "Журнал аудита",
@@ -50,6 +52,10 @@ let mcpTokens = [];
 let tgConfig = { settings: null, rules: [] };
 let adminUsers = [];
 let auditEvents = [];
+let schedulerJobs = [];
+let schedulerRuns = [];
+let vmsSnapshots = [];
+let registrySnapshots = [];
 let openApiSpecs = { mcp: null, admin: null };
 let openApiMode = "mcp";
 
@@ -57,7 +63,9 @@ let editingServer = null;
 let editingToken = null;
 let editingTgRule = null;
 let editingAdminUser = null;
+let editingSchedJob = null;
 let savingServer = false;
+const runningJobs = new Set();
 
 let srvOpInputs = [];
 let tokOpInputs = [];
@@ -198,8 +206,12 @@ function signOut(reason = "") {
   mcpTokens = [];
   adminUsers = [];
   auditEvents = [];
-  for (const d of [dialog, tokenDialog, secretDialog, tgRuleDialog, adminUserDialog]) {
-    if (d.open) d.close();
+  schedulerJobs = [];
+  schedulerRuns = [];
+  vmsSnapshots = [];
+  registrySnapshots = [];
+  for (const d of [dialog, tokenDialog, secretDialog, tgRuleDialog, adminUserDialog, schedDialog]) {
+    if (d && d.open) d.close();
   }
   mainNav.hidden = true;
   byId("whoami").hidden = true;
@@ -232,6 +244,7 @@ async function enterDashboard(principal) {
   byId("whoami-role").textContent = ROLE_LABELS[principal.role] || principal.role;
   byId("add").hidden = !canWrite();
   byId("add-token").hidden = !canWrite();
+  byId("add-sched-job").hidden = !canWrite();
   byId("add-tg-rule").hidden = !canWrite();
   byId("tg-save-btn").hidden = !canWrite();
   byId("test-tg-btn").hidden = !canWrite();
@@ -320,6 +333,7 @@ async function switchTab(tab) {
 
   if (tab === "servers") await refreshServers();
   else if (tab === "tokens") await Promise.all([loadServersQuiet(), refreshTokens()]);
+  else if (tab === "scheduler") await Promise.all([loadServersQuiet(), refreshScheduler()]);
   else if (tab === "telegram") await Promise.all([loadServersQuiet(), loadTokensQuiet(), loadTelegram()]);
   else if (tab === "admins") await refreshAdminUsers();
   else if (tab === "audit") await refreshAudit();
@@ -453,6 +467,39 @@ function renderServers() {
     row.insertCell().append(urlEl);
     row.insertCell().textContent = s.read_only ? "Только чтение" : "Чтение и запись";
     row.insertCell().textContent = String((s.operations || []).length) + " из " + allOperations.length;
+    const pollCell = row.insertCell();
+    const ps = s.poll_status;
+    if (!ps) {
+      pollCell.append(node("span", s.enabled ? "Ожидает опроса" : "Не опрашивается", "meta-sub"));
+    } else {
+      let badgeCls = "state off";
+      let badgeText = "Нет данных";
+      if (ps.health_ok === true) {
+        badgeCls = "state enabled";
+        badgeText = "Онлайн";
+      } else if (ps.health_ok === false) {
+        badgeCls = "state error";
+        badgeText = "Недоступен";
+      }
+      pollCell.append(node("span", badgeText, badgeCls));
+      const metrics = [];
+      const h = ps.health || {};
+      if (h.channels_online !== undefined && h.channels_total !== undefined) {
+        metrics.push(`кам. ${h.channels_online}/${h.channels_total}`);
+      } else if (ps.channels_count !== null && ps.channels_count !== undefined) {
+        metrics.push(`кам. ${ps.channels_count}`);
+      }
+      if (h.disks_stat_main_days !== undefined) {
+        metrics.push(`архив ${h.disks_stat_main_days} дн.`);
+      }
+      if (ps.health_error) metrics.push(ps.health_error);
+      if (metrics.length > 0) {
+        pollCell.append(node("span", metrics.join(" · "), "meta-sub"));
+      }
+      if (ps.health_polled_at) {
+        pollCell.append(node("span", "опрос: " + ps.health_polled_at, "meta-sub"));
+      }
+    }
     row.insertCell().append(
       node("span", s.enabled ? "Включён" : "Отключён", s.enabled ? "state enabled" : "state off")
     );
@@ -483,8 +530,10 @@ async function checkServer(server, button) {
     const total = res?.health?.channels_total;
     const extra = online !== undefined ? ` (каналы: ${online}/${total ?? "?"})` : "";
     message("registry-message", "«" + server.name + "» — соединение подтверждено" + extra + ".", "success");
+    await loadServersQuiet().then(renderServers).catch(() => {});
   } catch (err) {
     message("registry-message", "«" + server.name + "» — " + err.message, "error");
+    await loadServersQuiet().then(renderServers).catch(() => {});
   } finally {
     checks.delete(server.id);
     if (button.isConnected) showBusy(button, false, "Проверить");
@@ -1427,3 +1476,343 @@ async function runBackupImport(dryRun) {
 
 byId("backup-dry-run-btn").addEventListener("click", () => runBackupImport(true));
 byId("backup-import-btn").addEventListener("click", () => runBackupImport(false));
+
+// --- Scheduler & Snapshots -------------------------------------------------------------
+
+const ACTION_KIND_LABELS = {
+  fleet_health_watch: "Мониторинг /health и кэша",
+  camera_inventory_diff: "Кэш камер/объектов + diff",
+  vms_events_watcher: "Поток событий VMS → ТГ",
+  trassir_vms_config_backup: "Бэкап конфига TRASSIR VMS",
+  mcp_registry_maintenance: "Бэкап реестра MCP + очистка",
+  vms_user_security_audit: "Аудит пользователей VMS",
+};
+
+const ACTION_DEFAULT_PARAMS = {
+  fleet_health_watch: { min_archive_days: 0, max_cpu_load: 95, fail_threshold: 2 },
+  camera_inventory_diff: { include_objects: true, alert_on_diff: true },
+  vms_events_watcher: { use_telegram_settings: true, attach_screenshot: false, max_messages_per_tick: 5 },
+  trassir_vms_config_backup: { include_channels: true, include_ip_devices: true, include_scripts: true, keep_versions: 14 },
+  mcp_registry_maintenance: { warn_days: [7, 1], audit_retention_days: 90, runs_retention_days: 30, keep_versions: 14 },
+  vms_user_security_audit: { include_collector: true, limit: 20 },
+};
+
+function schedStatusMeta(status) {
+  if (status === "ok") return ["state enabled", "Успешно"];
+  if (status === "partial") return ["state warn", "Частично"];
+  if (status === "running") return ["state running", "Выполняется"];
+  if (status === "skipped") return ["state off", "Пропущено"];
+  if (status === "error") return ["state error", "Ошибка"];
+  return ["state off", status || "Не запускалась"];
+}
+
+function updateSchedKindVisibility() {
+  const isCron = byId("sched-kind").value === "cron";
+  byId("sched-interval-box").hidden = isCron;
+  byId("sched-cron-box").hidden = !isCron;
+}
+
+byId("sched-kind").addEventListener("change", updateSchedKindVisibility);
+byId("sched-action").addEventListener("change", () => {
+  if (!editingSchedJob) {
+    const kind = byId("sched-action").value;
+    byId("sched-params").value = JSON.stringify(ACTION_DEFAULT_PARAMS[kind] || {}, null, 2);
+  }
+});
+
+async function refreshScheduler(savedMsg = "") {
+  const btn = byId("refresh-scheduler");
+  showBusy(btn, true, "Обновление…");
+  message("sched-message", savedMsg || "Загрузка планировщика…");
+  try {
+    const [jobsRes, runsRes, vmsRes, regRes] = await Promise.all([
+      api("/api/scheduler/jobs"),
+      api("/api/scheduler/runs?limit=50"),
+      api("/api/scheduler/snapshots/vms?limit=30"),
+      api("/api/scheduler/snapshots/registry?limit=20"),
+    ]);
+    const ready = jobsRes?.schema_ready !== false;
+    byId("sched-schema-banner").hidden = ready;
+    byId("add-sched-job").disabled = !ready;
+    schedulerJobs = Array.isArray(jobsRes?.jobs) ? jobsRes.jobs : [];
+    schedulerRuns = Array.isArray(runsRes?.runs) ? runsRes.runs : [];
+    vmsSnapshots = Array.isArray(vmsRes?.snapshots) ? vmsRes.snapshots : [];
+    registrySnapshots = Array.isArray(regRes?.snapshots) ? regRes.snapshots : [];
+    renderSchedulerJobs();
+    renderSchedulerRuns();
+    renderSchedulerSnapshots();
+    message("sched-message", savedMsg || "Данные планировщика обновлены.", "success");
+  } catch (err) {
+    message("sched-message", err.message, "error");
+  } finally {
+    showBusy(btn, false, "Обновить");
+  }
+}
+
+function renderSchedulerJobs() {
+  const tbody = byId("sched-jobs-tbody");
+  tbody.replaceChildren();
+  byId("sched-jobs-count").textContent = String(schedulerJobs.length);
+  byId("sched-jobs-wrap").hidden = schedulerJobs.length === 0;
+  byId("sched-jobs-empty").hidden = schedulerJobs.length > 0;
+  for (const job of schedulerJobs) {
+    const tr = node("tr");
+    const nameCell = tr.insertCell();
+    nameCell.append(
+      node("div", job.name, "server-name"),
+      node("span", ACTION_KIND_LABELS[job.action_kind] || job.action_kind, "meta-sub")
+    );
+    if (job.description) {
+      nameCell.append(node("span", job.description, "meta-sub"));
+    }
+
+    const schedCell = tr.insertCell();
+    if (job.schedule_kind === "cron") {
+      schedCell.append(
+        node("code", job.cron_expr || ""),
+        node("span", `UTC${job.tz_offset_mins >= 0 ? "+" : ""}${(job.tz_offset_mins / 60).toFixed(job.tz_offset_mins % 60 ? 1 : 0)}`, "meta-sub")
+      );
+    } else {
+      schedCell.textContent = `каждые ${job.interval_secs || 60} с`;
+    }
+
+    tr.insertCell().textContent =
+      job.server_ids && job.server_ids.length > 0 ? job.server_ids.join(", ") : "Все активные";
+
+    const lastCell = tr.insertCell();
+    lastCell.append(node("div", job.last_run_at || "—"));
+    if (job.last_summary) {
+      lastCell.append(node("span", job.last_summary, "meta-sub"));
+    }
+
+    tr.insertCell().textContent = job.next_run_at || "—";
+
+    const stCell = tr.insertCell();
+    const [cls, label] = schedStatusMeta(job.last_status);
+    stCell.append(
+      node("span", job.enabled ? label : "Отключена", job.enabled ? cls : "state off")
+    );
+
+    const acts = node("div", "", "actions");
+    if (canWrite()) {
+      acts.append(
+        actionBtn(
+          runningJobs.has(job.id) ? "Запуск…" : "Запустить",
+          "Запустить " + job.name,
+          () => runSchedulerJobNow(job)
+        ),
+        actionBtn("Изменить", "Изменить " + job.name, () => openSchedulerEditor(job))
+      );
+    } else {
+      acts.append(node("span", "Только просмотр", "server-id"));
+    }
+    tr.insertCell().append(acts);
+    tbody.append(tr);
+  }
+}
+
+function renderSchedulerRuns() {
+  const tbody = byId("sched-runs-tbody");
+  tbody.replaceChildren();
+  byId("sched-runs-count").textContent = String(schedulerRuns.length);
+  byId("sched-runs-wrap").hidden = schedulerRuns.length === 0;
+  byId("sched-runs-empty").hidden = schedulerRuns.length > 0;
+  for (const r of schedulerRuns) {
+    const tr = node("tr");
+    tr.insertCell().textContent = r.started_at || "—";
+    tr.insertCell().append(
+      node("div", r.job_name, "server-name"),
+      node("span", r.action_kind, "meta-sub")
+    );
+    tr.insertCell().textContent = r.trigger_kind === "manual" ? "Вручную" : "Расписание";
+    const [cls, label] = schedStatusMeta(r.status);
+    tr.insertCell().append(node("span", label, cls));
+    tr.insertCell().textContent = r.duration_ms !== null && r.duration_ms !== undefined ? `${r.duration_ms} мс` : "—";
+    tr.insertCell().textContent = r.summary || "—";
+    tbody.append(tr);
+  }
+}
+
+async function downloadSnapshotJson(url, filename) {
+  try {
+    const data = await api(url);
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(link.href);
+  } catch (err) {
+    message("sched-message", err.message, "error");
+  }
+}
+
+function renderSchedulerSnapshots() {
+  const vBody = byId("sched-vms-snaps-tbody");
+  vBody.replaceChildren();
+  byId("sched-vms-snaps-count").textContent = String(vmsSnapshots.length);
+  byId("sched-vms-snaps-wrap").hidden = vmsSnapshots.length === 0;
+  byId("sched-vms-snaps-empty").hidden = vmsSnapshots.length > 0;
+  for (const s of vmsSnapshots) {
+    const tr = node("tr");
+    tr.insertCell().append(
+      node("div", s.server_id, "server-name"),
+      node("span", s.created_at, "meta-sub")
+    );
+    tr.insertCell().textContent = s.diff_summary || "—";
+    tr.insertCell().append(node("code", (s.sha256_hex || "").slice(0, 12)));
+    tr.insertCell().append(
+      actionBtn("Скачать", "Скачать снимок " + s.server_id, () =>
+        downloadSnapshotJson(
+          "/api/scheduler/snapshots/vms/" + encodeURIComponent(s.id),
+          `vms-${s.server_id}-${s.created_at.replace(/[:]/g, "-")}.json`
+        )
+      )
+    );
+    vBody.append(tr);
+  }
+
+  const rBody = byId("sched-reg-snaps-tbody");
+  rBody.replaceChildren();
+  byId("sched-reg-snaps-count").textContent = String(registrySnapshots.length);
+  byId("sched-reg-snaps-wrap").hidden = registrySnapshots.length === 0;
+  byId("sched-reg-snaps-empty").hidden = registrySnapshots.length > 0;
+  for (const s of registrySnapshots) {
+    const tr = node("tr");
+    tr.insertCell().textContent = s.created_at;
+    tr.insertCell().append(node("code", (s.sha256_hex || "").slice(0, 12)));
+    tr.insertCell().textContent = `${Math.max(1, Math.round((s.size_bytes || 0) / 1024))} КБ`;
+    tr.insertCell().append(
+      actionBtn("Скачать", "Скачать снимок реестра", () =>
+        downloadSnapshotJson(
+          "/api/scheduler/snapshots/registry/" + encodeURIComponent(s.id),
+          `trassir-mcp-registry-${s.created_at.replace(/[:]/g, "-")}.json`
+        )
+      )
+    );
+    rBody.append(tr);
+  }
+}
+
+async function runSchedulerJobNow(job) {
+  if (runningJobs.has(job.id)) return;
+  runningJobs.add(job.id);
+  renderSchedulerJobs();
+  message("sched-message", "Выполняется «" + job.name + "»…");
+  try {
+    const res = await api("/api/scheduler/jobs/" + encodeURIComponent(job.id) + "/run", "POST", {});
+    await refreshScheduler("«" + job.name + "»: " + (res?.summary || res?.status || "выполнено") + ".");
+    await loadServersQuiet();
+  } catch (err) {
+    message("sched-message", "«" + job.name + "»: " + err.message, "error");
+  } finally {
+    runningJobs.delete(job.id);
+    renderSchedulerJobs();
+  }
+}
+
+function openSchedulerEditor(job = null) {
+  byId("sched-form").reset();
+  editingSchedJob = job;
+  byId("sched-dialog-title").textContent = job ? "Изменить задачу планировщика" : "Новая задача планировщика";
+  byId("sched-name").value = job?.name || "";
+  byId("sched-action").value = job?.action_kind || "fleet_health_watch";
+  byId("sched-action").disabled = Boolean(job?.slug);
+  byId("sched-desc").value = job?.description || "";
+  byId("sched-enabled").checked = job?.enabled ?? true;
+  byId("sched-notify-tg").checked = job?.notify_telegram ?? true;
+  byId("sched-kind").value = job?.schedule_kind || "interval";
+  byId("sched-interval").value = String(job?.interval_secs || 30);
+  byId("sched-cron").value = job?.cron_expr || "0 3 * * *";
+  byId("sched-tz").value = String(job?.tz_offset_mins ?? 180);
+  byId("sched-cooldown").value = String(job?.cooldown_secs ?? 300);
+  byId("sched-timeout").value = String(job?.timeout_secs ?? 60);
+  byId("sched-tg-chat").value = job?.telegram_chat_id || "";
+  byId("sched-tg-thread").value = job?.telegram_thread_id !== null && job?.telegram_thread_id !== undefined ? String(job.telegram_thread_id) : "";
+
+  const srvBox = byId("sched-servers");
+  srvBox.replaceChildren();
+  const selected = new Set(job?.server_ids || []);
+  for (const s of servers) {
+    const label = node("label", "", "check");
+    const cb = node("input");
+    cb.type = "checkbox";
+    cb.value = s.id;
+    cb.checked = selected.has(s.id);
+    label.append(cb, document.createTextNode(`${s.name} (${s.id})`));
+    srvBox.append(label);
+  }
+  const paramsObj = job?.params || ACTION_DEFAULT_PARAMS[byId("sched-action").value] || {};
+  byId("sched-params").value = JSON.stringify(paramsObj, null, 2);
+  byId("delete-sched-btn").hidden = !job || Boolean(job.slug);
+  updateSchedKindVisibility();
+  message("sched-dialog-message", "");
+  schedDialog.showModal();
+}
+
+byId("sched-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  let paramsVal = {};
+  const rawParams = byId("sched-params").value.trim();
+  if (rawParams) {
+    try {
+      paramsVal = JSON.parse(rawParams);
+    } catch {
+      message("sched-dialog-message", "Некорректный JSON в параметрах действия.", "error");
+      return;
+    }
+  }
+  const kind = byId("sched-kind").value;
+  const threadRaw = byId("sched-tg-thread").value.trim();
+  const payload = {
+    name: byId("sched-name").value.trim(),
+    description: byId("sched-desc").value.trim(),
+    action_kind: byId("sched-action").value,
+    enabled: byId("sched-enabled").checked,
+    schedule_kind: kind,
+    interval_secs: kind === "interval" ? Number.parseInt(byId("sched-interval").value || "60", 10) : null,
+    cron_expr: kind === "cron" ? byId("sched-cron").value.trim() : null,
+    tz_offset_mins: Number.parseInt(byId("sched-tz").value || "180", 10),
+    server_ids: Array.from(byId("sched-servers").querySelectorAll("input:checked")).map((el) => el.value),
+    params: paramsVal,
+    cooldown_secs: Number.parseInt(byId("sched-cooldown").value || "300", 10),
+    timeout_secs: Number.parseInt(byId("sched-timeout").value || "60", 10),
+    notify_telegram: byId("sched-notify-tg").checked,
+    telegram_chat_id: byId("sched-tg-chat").value.trim() || null,
+    telegram_thread_id: threadRaw ? Number.parseInt(threadRaw, 10) : null,
+  };
+  const btn = byId("sched-save");
+  showBusy(btn, true, "Сохранение…");
+  try {
+    if (editingSchedJob) {
+      await api("/api/scheduler/jobs/" + encodeURIComponent(editingSchedJob.id), "PATCH", payload);
+    } else {
+      await api("/api/scheduler/jobs", "POST", payload);
+    }
+    schedDialog.close();
+    await refreshScheduler("Задача планировщика сохранена.");
+  } catch (err) {
+    message("sched-dialog-message", err.message, "error");
+  } finally {
+    showBusy(btn, false, "Сохранить");
+  }
+});
+
+byId("delete-sched-btn").addEventListener("click", async () => {
+  if (!editingSchedJob) return;
+  if (!window.confirm("Удалить задачу «" + editingSchedJob.name + "»?")) return;
+  try {
+    await api("/api/scheduler/jobs/" + encodeURIComponent(editingSchedJob.id), "DELETE");
+    schedDialog.close();
+    await refreshScheduler("Задача удалена.");
+  } catch (err) {
+    message("sched-dialog-message", err.message, "error");
+  }
+});
+
+byId("refresh-scheduler").addEventListener("click", () => refreshScheduler());
+byId("add-sched-job").addEventListener("click", () => openSchedulerEditor());
+byId("sched-close").addEventListener("click", () => schedDialog.close());
+byId("sched-cancel").addEventListener("click", () => schedDialog.close());

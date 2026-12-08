@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use hyper::http::Method;
 use openssl::sha::sha256;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -114,19 +115,67 @@ fn parse_port(val: Option<&Value>) -> Option<u16> {
     .filter(|p| *p > 0)
 }
 
-async fn webserver_ports(node: &Node) -> WebserverPorts {
-    let read_port = |key: &'static str, default: u16| async move {
-        node.read_path_segments(&["settings", "webserver", key])
-            .await
-            .ok()
-            .and_then(|v| parse_port(v.get("value")))
-            .unwrap_or(default)
-    };
+async fn webserver_ports(node: &Arc<Node>) -> WebserverPorts {
+    let key = "webserver_ports".to_owned();
+    let n = Arc::clone(node);
+    if let Ok((val, _)) = node
+        .json_cache
+        .get_or_try_load(
+            key,
+            super::TTL_STATIC,
+            false,
+            |_| 64,
+            move || {
+                let n = Arc::clone(&n);
+                async move {
+                    let read_port = |key: &'static str, default: u16| {
+                        let n = Arc::clone(&n);
+                        async move {
+                            n.read_path_segments(&["settings", "webserver", key])
+                                .await
+                                .ok()
+                                .and_then(|v| parse_port(v.get("value")))
+                                .unwrap_or(default)
+                        }
+                    };
+                    let default_http = n.base.port_or_known_default().unwrap_or(8080);
+                    let videoserver_port = read_port("videoserver_port", 555).await;
+                    let rtsp_port = read_port("rtsp_port", 554).await;
+                    let http_port = read_port("http_port", default_http).await;
+                    Ok(json!({
+                        "videoserver_port": videoserver_port,
+                        "rtsp_port": rtsp_port,
+                        "http_port": http_port,
+                    }))
+                }
+            },
+        )
+        .await
+    {
+        let default_http = node.base.port_or_known_default().unwrap_or(8080);
+        return WebserverPorts {
+            videoserver_port: val
+                .get("videoserver_port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(555),
+            rtsp_port: val
+                .get("rtsp_port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(554),
+            http_port: val
+                .get("http_port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(default_http),
+        };
+    }
     let default_http = node.base.port_or_known_default().unwrap_or(8080);
     WebserverPorts {
-        videoserver_port: read_port("videoserver_port", 555).await,
-        rtsp_port: read_port("rtsp_port", 554).await,
-        http_port: read_port("http_port", default_http).await,
+        videoserver_port: 555,
+        rtsp_port: 554,
+        http_port: default_http,
     }
 }
 
@@ -175,7 +224,7 @@ fn formatted_host(node: &Node) -> Result<String> {
     })
 }
 
-pub(super) async fn channel_stream_url(node: &Node, params: StreamUrlParams) -> Result<Value> {
+pub(super) async fn channel_stream_url(node: Arc<Node>, params: StreamUrlParams) -> Result<Value> {
     let channel_guid = validate_guid(&params.channel_guid, "channel_guid")?;
     let container = params.container.as_str();
     let stream = params.stream.as_str();
@@ -217,9 +266,9 @@ pub(super) async fn channel_stream_url(node: &Node, params: StreamUrlParams) -> 
         extra.push(("hw", if hw_flag { "true" } else { "false" }));
     }
 
-    let ports = webserver_ports(node).await;
-    let token = request_video_token(node, channel_guid, container, stream, &extra).await?;
-    let host = formatted_host(node)?;
+    let ports = webserver_ports(&node).await;
+    let token = request_video_token(&node, channel_guid, container, stream, &extra).await?;
+    let host = formatted_host(&node)?;
 
     let primary_url = match container {
         "rtsp" => format!("rtsp://{host}:{}/{token}", ports.videoserver_port),
@@ -249,7 +298,7 @@ pub(super) async fn channel_stream_url(node: &Node, params: StreamUrlParams) -> 
     Ok(out)
 }
 
-async fn open_archive_token(node: &Node, channel_guid: &str, stream: &str) -> Result<String> {
+async fn open_archive_token(node: &Arc<Node>, channel_guid: &str, stream: &str) -> Result<String> {
     ensure!(
         matches!(stream, "archive_main" | "archive_sub"),
         "archive stream must be archive_main or archive_sub"
@@ -262,7 +311,7 @@ async fn open_archive_token(node: &Node, channel_guid: &str, stream: &str) -> Re
 }
 
 pub(super) async fn archive_status(
-    node: &Node,
+    node: Arc<Node>,
     raw_channel_guid: &str,
     query_type: &str,
     stream: &str,
@@ -273,7 +322,7 @@ pub(super) async fn archive_status(
         "query_type must be one of: calendar, timeline, state, all"
     );
 
-    let token = open_archive_token(node, channel_guid, stream).await?;
+    let token = open_archive_token(&node, channel_guid, stream).await?;
     if query_type != "all" {
         let data = node
             .call_json(
@@ -331,7 +380,7 @@ pub(super) async fn archive_status(
 }
 
 pub(super) async fn archive_playback_control(
-    node: &Node,
+    node: Arc<Node>,
     params: ArchiveCommandParams,
 ) -> Result<Value> {
     ensure!(
@@ -357,7 +406,7 @@ pub(super) async fn archive_playback_control(
                 .as_deref()
                 .ok_or_else(|| anyhow!("specify either token or channel_guid"))?;
             let ch = validate_guid(ch, "channel_guid")?;
-            open_archive_token(node, ch, &params.stream).await?
+            open_archive_token(&node, ch, &params.stream).await?
         }
     };
 

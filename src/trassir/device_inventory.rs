@@ -64,7 +64,7 @@ pub(super) fn driver_families(body: Value) -> Result<Value> {
     Ok(json!({"families": families, "count": families.len()}))
 }
 
-pub(super) fn ip_devices(objects: Vec<Value>) -> Result<Value> {
+pub(crate) fn ip_devices(objects: Vec<Value>) -> Result<Value> {
     ensure!(
         objects.len() <= 32_768,
         "too many TRASSIR objects for device inventory"

@@ -192,8 +192,8 @@ async fn only_a_stale_session_is_replayed_and_login_is_rate_limited() {
     let start = Instant::now();
     assert!(manager.channels("test").await.unwrap().is_empty());
     assert!(start.elapsed() >= LOGIN_SPACING);
-    assert!(manager.channels("test").await.is_err());
-    assert!(manager.channels("test").await.is_err());
+    assert!(manager.channels_with_fresh("test", true).await.is_err());
+    assert!(manager.channels_with_fresh("test", true).await.is_err());
     let log = fixture.log();
     assert_eq!(log.len(), 6);
     assert!(log[1].contains("sid=expired"));
@@ -479,15 +479,30 @@ async fn legacy_static_rsa_1024_self_signed_cert_requires_exact_pin() {
     // With a different cert in ca_pem: must fail closed before sending HTTP bytes.
     let mut wrong_pin = base_config.clone();
     wrong_pin.ca_pem = Some(other_pem);
-    assert!(Fixture::manager_for(&wrong_pin)
+    let wrong_err = Fixture::manager_for(&wrong_pin)
         .health("legacy")
         .await
-        .is_err());
+        .unwrap_err()
+        .to_string();
+    assert!(
+        wrong_err.contains("certificate verification failed"),
+        "unexpected error: {wrong_err}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    // Probing the peer certificate over TLS 1.2 RSA-1024 yields valid PEM without HTTP bytes.
+    let probed = super::probe_peer_certificate(&reqwest::Url::parse(&base_config.url).unwrap())
+        .await
+        .expect("probe_peer_certificate must extract 1024-bit RSA self-signed cert");
+    assert_eq!(probed.subject, "CN=TRASSIR");
+    assert_eq!(probed.chain_len, 1);
+    assert!(!probed.sha256.is_empty());
+    assert_eq!(probed.ca_pem.trim(), cert_pem.trim());
     assert!(requests.lock().unwrap().is_empty());
 
     // With the exact server certificate in ca_pem: static RSA 1024-bit succeeds.
     let mut pinned = base_config;
-    pinned.ca_pem = Some(cert_pem);
+    pinned.ca_pem = Some(probed.ca_pem);
     let manager = Fixture::manager_for(&pinned);
     let health = manager.health("legacy").await.unwrap();
     assert_eq!(health["uptime"], "123");
@@ -1781,4 +1796,117 @@ async fn user_audit_report_and_script_delete_work() {
         deleted,
         json!({"deleted_script_guid":"scAudit","deleted":true})
     );
+}
+
+#[tokio::test]
+async fn request_cache_handles_ttl_singleflight_fresh_and_screenshot_rules() {
+    use serde_json::json;
+
+    let jpeg_with = |tag: u8| Reply {
+        status: 200,
+        content_type: "image/jpeg",
+        body: vec![255, 216, 255, 238, tag, 6, 255, 0, 255, 217],
+        additional_headers: String::new(),
+    };
+    let replies = vec![
+        Reply::login("cache-sid"),
+        // 1. First channels call (miss -> cached)
+        Reply::json(json!({"channels":[{"guid":"cam01","name":"Cam 1"}]})),
+        // 2. channels after fresh=true (bypasses TTL)
+        Reply::json(json!({"channels":[{"guid":"cam01","name":"Cam 1 Updated"}]})),
+        // 3. First script_list (miss -> cached)
+        Reply::json(json!({"name":"scripts","type":"ScriptFolder","subdirs":[]})),
+        // 4. script_deploy invalidates Scripts -> next script_list hits mock again
+        Reply::json(
+            json!({"name":"scripts","type":"ScriptFolder","subdirs":["sc1"],"values":["script_new_guid","script_create_now"]}),
+        ),
+        Reply::json(
+            json!({"directory":"scripts/","name":"script_new_guid","type":"string","value":"sc2"}),
+        ),
+        Reply::json(json!({"success":"1"})),
+        Reply::json(
+            json!({"name":"scripts","type":"ScriptFolder","subdirs":["sc1","sc2"],"values":[]}),
+        ),
+        Reply::json(json!({"success":"1"})),
+        Reply::json(json!({"success":"1"})),
+        Reply::json(json!({"name":"scripts","type":"ScriptFolder","subdirs":["sc2"]})),
+        Reply::json(json!({"name":"sc2","type":"Script","subdirs":[],"values":["name"]})),
+        Reply::json(
+            json!({"directory":"scripts/sc2/","name":"name","type":"string","value":"Test"}),
+        ),
+        // 5. Health sequential calls -> TTL=0 (both hit server)
+        Reply::json(json!({"disks":1,"channels_total":1,"channels_online":1})),
+        Reply::json(json!({"disks":1,"channels_total":1,"channels_online":1})),
+        // 6. Archived screenshot (non-zero ts -> cached, 1 HTTP hit for 2 calls)
+        jpeg_with(0x01),
+        // 7. Live screenshot (ts=None -> never cached across sequential calls -> 2 HTTP hits)
+        jpeg_with(0x02),
+        jpeg_with(0x03),
+    ];
+
+    let fixture = Fixture::new(replies).await;
+    let mut cfg = fixture.config.clone();
+    cfg.read_only = false;
+    cfg.sdk_password = Some("sdk".into());
+    let manager = Fixture::manager_for(&cfg);
+
+    let ch1 = manager.channels("test").await.unwrap();
+    let ch2 = manager.channels("test").await.unwrap();
+    assert_eq!(ch1, ch2);
+    assert_eq!(ch2[0]["name"], "Cam 1");
+
+    // fresh=true bypasses TTL cache and updates stored value
+    let ch_fresh = manager.channels_with_fresh("test", true).await.unwrap();
+    assert_eq!(ch_fresh[0]["name"], "Cam 1 Updated");
+    assert_eq!(
+        manager.channels("test").await.unwrap()[0]["name"],
+        "Cam 1 Updated"
+    );
+
+    // Script list cache hit, then invalidated on script_deploy
+    let sl1 = manager.script_list("test", None).await.unwrap();
+    let sl2 = manager.script_list("test", None).await.unwrap();
+    assert_eq!(sl1, sl2);
+    assert_eq!(sl1["items"].as_array().unwrap().len(), 0);
+
+    manager
+        .script_deploy(
+            "test",
+            DeployScriptParams {
+                script_guid: None,
+                name: Some("Test".into()),
+                script: Some("alert(1)".into()),
+                language: None,
+                parameters: None,
+                enable: None,
+            },
+        )
+        .await
+        .unwrap();
+    let sl_after = manager.script_list("test", None).await.unwrap();
+    assert_eq!(sl_after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(sl_after["items"][0]["name"], "Test");
+
+    // Health has TTL=0: two sequential calls both hit TRASSIR
+    assert_eq!(manager.health("test").await.unwrap()["disks"], 1);
+    assert_eq!(manager.health("test").await.unwrap()["disks"], 1);
+
+    // Archived screenshot caches by timestamp
+    let arch1 = manager
+        .screenshot("test", "cam01", Some("1700000000"))
+        .await
+        .unwrap();
+    let arch2 = manager
+        .screenshot("test", "cam01", Some("1700000000"))
+        .await
+        .unwrap();
+    assert_eq!(arch1, arch2);
+
+    // Live screenshot (None) never caches across sequential calls
+    let live1 = manager.screenshot("test", "cam01", None).await.unwrap();
+    let live2 = manager.screenshot("test", "cam01", None).await.unwrap();
+    assert_ne!(live1, live2);
+
+    let stats = manager.cache_stats().await;
+    assert!(stats.hits >= 3, "expected >=3 cache hits, got {:?}", stats);
 }

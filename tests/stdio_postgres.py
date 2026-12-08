@@ -52,7 +52,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.server.sdk_logins += 1
             sid = SDK_SID if self.server.sdk_logins == 1 else f"{SDK_SID}-{self.server.sdk_logins}"
             payload = {"success": 1, "sid": sid}
-        elif request.path == "/objects/" and params == {"sid": [SDK_SID]}:
+        elif request.path == "/objects/" and set(params) == {"sid"} and params["sid"][0].startswith(SDK_SID):
             payload = [
                 {"name":"Fixture channel", "guid":"cam01", "class":"Channel", "parent":"device01"},
                 {"name":"Fixture device", "guid":"device01", "class":"IP Device", "parent":"server01",
@@ -735,6 +735,7 @@ def check_rbac_http_admin_telegram_openapi(binary, pg_bin):
                 "009_user_audit.sql",
                 "010_tokens_admin_telegram.sql",
                 "011_config_backup_and_vms_tools.sql",
+                "012_poll_cache_and_scheduler.sql",
             ):
                 sql((ROOT / "migrations" / mig).read_text())
 
@@ -759,7 +760,7 @@ def check_rbac_http_admin_telegram_openapi(binary, pg_bin):
                     headers["Authorization"] = f"Bearer {token}"
                 if payload is not None:
                     headers["Content-Type"] = "application/json"
-                conn = HTTPConnection("127.0.0.1", port, timeout=15)
+                conn = HTTPConnection("127.0.0.1", port, timeout=30)
                 try:
                     conn.request(method, path, json.dumps(payload) if payload is not None else None, headers)
                     resp = conn.getresponse()
@@ -1004,6 +1005,167 @@ def check_rbac_http_admin_telegram_openapi(binary, pg_bin):
                 real_vms = json.loads(body)["data"]
                 assert real_vms["updated_count"] == 1 and fixture.webserver_port == 8088
                 assert any(s.get("path") == "license" for s in real_vms["skipped"])
+
+                # Verify Scheduler API, Two-Tier Poll Cache, Cache Bypass, Trigger Invalidation, & Backups
+                assert "/api/scheduler/jobs" in admin_oa["paths"]
+                st, _, body = http_req(admin_port, "GET", "/api/scheduler/jobs", token=viewer_tok)
+                assert st == 200, (st, body)
+                sched_res = json.loads(body)
+                assert sched_res["schema_ready"] is True and len(sched_res["jobs"]) == 6
+                jobs_by_slug = {j["slug"]: j for j in sched_res["jobs"] if j.get("slug")}
+                assert {
+                    "fleet-health-watch",
+                    "camera-inventory-diff",
+                    "vms-events-watcher",
+                    "trassir-vms-config-backup",
+                    "mcp-registry-maintenance",
+                    "vms-user-security-audit",
+                } <= set(jobs_by_slug)
+
+                # Viewer cannot create or run scheduler jobs
+                assert http_req(admin_port, "POST", "/api/scheduler/jobs", {
+                    "name": "Viewer denied", "action_kind": "fleet_health_watch",
+                    "schedule_kind": "interval", "interval_secs": 60
+                }, token=viewer_tok)[0] == 403
+                assert http_req(
+                    admin_port, "POST", f"/api/scheduler/jobs/{jobs_by_slug['fleet-health-watch']['id']}/run", {}, token=viewer_tok
+                )[0] == 403
+
+                # Enable poll/search tools on demo1 + token cache_tok
+                st, _, _ = http_req(admin_port, "PATCH", "/api/servers/demo1", {
+                    "id": "demo1", "name": "Node demo1", "url": f"https://127.0.0.1:{fixture.server_port}",
+                    "username": "viewer", "enabled": True, "read_only": False, "screenshot_profile": "dssl_query",
+                    "operations": [
+                        "list_servers", "check_server_health", "list_channels",
+                        "get_objects", "settings_read", "settings_export",
+                    ],
+                }, token=adm_tok)
+                assert st == 200
+                st, _, body = http_req(admin_port, "POST", "/api/tokens", {
+                    "name": "Оператор кэша", "read_only": True, "all_servers": False,
+                    "allowed_servers": ["demo1"], "all_operations": False,
+                    "allowed_operations": [
+                        "list_servers", "check_server_health", "list_channels", "get_objects",
+                    ],
+                }, token=adm_tok)
+                assert st == 201
+                cache_tok = json.loads(body)["token"]
+
+                def trigger_job(slug):
+                    jid = jobs_by_slug[slug]["id"]
+                    for _ in range(8):
+                        status_code, _, raw = http_req(
+                            admin_port, "POST", f"/api/scheduler/jobs/{jid}/run", {}, token=adm_tok
+                        )
+                        if status_code == 409:
+                            time.sleep(0.4)
+                            continue
+                        assert status_code == 200, (slug, status_code, raw)
+                        return json.loads(raw)
+                    raise AssertionError(f"job {slug} stayed 409 locked")
+
+                # Restrict backup & diff jobs to demo1 so demo1 has clean cached entries without sleeping per server
+                for slug in ("fleet-health-watch", "camera-inventory-diff", "trassir-vms-config-backup"):
+                    j = jobs_by_slug[slug]
+                    st, _, b = http_req(admin_port, "PATCH", f"/api/scheduler/jobs/{j['id']}", {
+                        "name": j["name"], "description": j["description"], "action_kind": j["action_kind"],
+                        "enabled": j["enabled"], "schedule_kind": j["schedule_kind"],
+                        "interval_secs": j["interval_secs"], "cron_expr": j["cron_expr"],
+                        "tz_offset_mins": j["tz_offset_mins"], "server_ids": ["demo1"],
+                        "params": j["params"], "cooldown_secs": j["cooldown_secs"],
+                        "timeout_secs": j["timeout_secs"], "notify_telegram": False,
+                    }, token=adm_tok)
+                    assert st == 200, (slug, st, b)
+
+                res_health = trigger_job("fleet-health-watch")
+                assert res_health["status"] == "ok", res_health
+                res_inv = trigger_job("camera-inventory-diff")
+                assert res_inv["status"] == "ok", res_inv
+
+                # GET /api/servers includes populated poll_status
+                st, _, body = http_req(admin_port, "GET", "/api/servers", token=adm_tok)
+                assert st == 200
+                demo1_summary = next(s for s in json.loads(body)["servers"] if s["id"] == "demo1")
+                assert demo1_summary["poll_status"]["health_ok"] is True
+                assert demo1_summary["poll_status"]["channels_count"] == 3
+                assert demo1_summary["poll_status"]["objects_count"] == 2
+
+                # Read via MCP /tools/* must be served from PG server_poll_cache with ZERO extra HTTP hits!
+                hits_before_cache_reads = len(fixture.paths)
+                for tool_name, t_args in (
+                    ("fleet_health_summary", {"server_ids": ["demo1"]}),
+                    ("fleet_search", {"query": "Second"}),
+                    ("list_channels", {"server_id": "demo1"}),
+                    ("get_objects", {"server_id": "demo1"}),
+                ):
+                    st, _, body = http_req(mcp_port, "POST", f"/tools/{tool_name}", t_args, token=cache_tok)
+                    assert st == 200, (tool_name, st, body)
+                assert len(fixture.paths) == hits_before_cache_reads, (
+                    "Expected zero VMS hits when server_poll_cache is fresh!",
+                    fixture.paths[hits_before_cache_reads:],
+                )
+
+                # fresh=true and Cache-Control: no-cache bypass both caches and hit /channels directly!
+                st, _, _ = http_req(mcp_port, "POST", "/tools/list_channels", {"server_id": "demo1", "fresh": True}, token=cache_tok)
+                assert st == 200 and "/channels" in fixture.paths[hits_before_cache_reads:]
+                hits_after_fresh = len(fixture.paths)
+                st, _, _ = http_req(
+                    mcp_port, "POST", "/tools/list_channels", {"server_id": "demo1"},
+                    token=cache_tok, extra={"Cache-Control": "no-cache"},
+                )
+                assert st == 200 and "/channels" in fixture.paths[hits_after_fresh:]
+
+                # PostgreSQL invalidation trigger clears server_poll_cache when server config changes!
+                st, _, _ = http_req(admin_port, "PATCH", "/api/servers/demo1", {
+                    "id": "demo1", "name": "Node demo1", "url": f"https://127.0.0.1:{fixture.server_port}",
+                    "username": "viewer", "enabled": True, "read_only": False, "screenshot_profile": "legacy_path",
+                    "operations": [
+                        "list_servers", "check_server_health", "list_channels",
+                        "get_objects", "settings_read", "settings_export",
+                    ],
+                }, token=adm_tok)
+                assert st == 200
+                poll_rows = sql(
+                    "SELECT count(*) FROM mcp_registry.server_poll_cache WHERE server_id='demo1';",
+                    args=("-At",), role=ROLE,
+                )
+                assert poll_rows.stdout.strip() == "0"
+
+                # Verify VMS config backup & Registry maintenance snapshots
+                res_vms_bk = trigger_job("trassir-vms-config-backup")
+                assert res_vms_bk["status"] == "ok", res_vms_bk
+                res_reg_bk = trigger_job("mcp-registry-maintenance")
+                assert res_reg_bk["status"] == "ok", res_reg_bk
+
+                st, _, body = http_req(admin_port, "GET", "/api/scheduler/snapshots/vms?server_id=demo1", token=adm_tok)
+                assert st == 200
+                vms_snaps = json.loads(body)["snapshots"]
+                assert len(vms_snaps) >= 1
+                st, _, body = http_req(admin_port, "GET", f"/api/scheduler/snapshots/vms/{vms_snaps[0]['id']}", token=adm_tok)
+                assert st == 200 and json.loads(body)["format"] == "trassir_vms.config.v1"
+
+                st, _, body = http_req(admin_port, "GET", "/api/scheduler/snapshots/registry", token=adm_tok)
+                assert st == 200
+                reg_snaps = json.loads(body)["snapshots"]
+                assert len(reg_snaps) >= 1
+                st, _, body = http_req(admin_port, "GET", f"/api/scheduler/snapshots/registry/{reg_snaps[0]['id']}", token=adm_tok)
+                reg_bundle = json.loads(body)
+                assert st == 200 and reg_bundle["format"] == "trassir_mcp.config.v1" and reg_bundle["includes_secrets"] is False
+
+                # Custom job CRUD & built-in deletion guard
+                assert http_req(
+                    admin_port, "DELETE", f"/api/scheduler/jobs/{jobs_by_slug['fleet-health-watch']['id']}", token=adm_tok
+                )[0] == 400
+                st, _, body = http_req(admin_port, "POST", "/api/scheduler/jobs", {
+                    "name": "Custom Daily Backup", "action_kind": "trassir_vms_config_backup",
+                    "enabled": False, "schedule_kind": "cron", "cron_expr": "15 4 * * *",
+                    "tz_offset_mins": 180, "server_ids": ["demo1"], "params": {"keep_versions": 7},
+                }, token=adm_tok)
+                assert st == 201, (st, body)
+                custom_jid = json.loads(body)["id"]
+                assert http_req(admin_port, "DELETE", f"/api/scheduler/jobs/{custom_jid}", token=adm_tok)[0] == 200
+                st, _, body = http_req(admin_port, "GET", "/api/scheduler/runs?limit=20", token=adm_tok)
+                assert st == 200 and len(json.loads(body)["runs"]) >= 4
 
                 # Audit log & logout revocation check
                 st, _, body = http_req(admin_port, "GET", "/api/audit", token=adm_tok)

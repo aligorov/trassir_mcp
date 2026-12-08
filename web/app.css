@@ -204,3 +204,9 @@ input[readonly], input:disabled, textarea:disabled { color: var(--muted); border
 .backup-summary-list { margin: 0.5rem 0 0.75rem; padding-left: 1.25rem; font-size: 0.84rem; color: var(--text); }
 .backup-summary-list li { margin: 0.2rem 0; }
 #backup-report { border: 1px solid var(--line); border-radius: 0.45rem; background: #0f141b; padding: 0.9rem 1rem; }
+.state.warn:before { background: var(--warn); }
+.state.running:before { background: var(--focus); }
+.meta-sub { display: block; color: var(--muted); font-size: 0.72rem; margin-top: 0.16rem; }
+.sched-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1.15rem; }
+.mono-area { width: 100%; font-family: ui-monospace, monospace; font-size: 0.8rem; }
+@media (max-width: 980px) { .sched-grid-2 { grid-template-columns: 1fr; } }

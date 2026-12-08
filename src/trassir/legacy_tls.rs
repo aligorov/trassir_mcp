@@ -9,20 +9,33 @@ use hyper::client::conn::http1;
 use hyper::http::{header, Method, Request};
 use hyper_util::rt::TokioIo;
 use openssl::{
+    hash::MessageDigest,
     ssl::{SslConnector, SslMethod, SslRef, SslVerifyMode, SslVersion},
     stack::Stack,
     x509::{
         store::{X509Store, X509StoreBuilder},
         verify::X509VerifyParam,
-        X509StoreContext, X509,
+        X509NameRef, X509StoreContext, X509,
     },
 };
 use reqwest::Url;
+use serde::Serialize;
 use std::{net::IpAddr, pin::Pin, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_openssl::SslStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PeerCertInfo {
+    pub ca_pem: String,
+    pub subject: String,
+    pub issuer: String,
+    pub sha256: String,
+    pub not_before: String,
+    pub not_after: String,
+    pub chain_len: usize,
+}
 
 pub(super) struct Client {
     connector: SslConnector,
@@ -66,54 +79,17 @@ impl Client {
         }
         store_builder.set_param(&param)?;
 
-        let mut builder = SslConnector::builder(SslMethod::tls_client())?;
-        builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
-        // Older TRASSIR builds only negotiate static RSA cipher suites with 1024-bit keys.
-        builder.set_cipher_list("DEFAULT:@SECLEVEL=0")?;
-        // Peer certificate trust (exact pin or CA + host) is enforced before sending HTTP bytes.
-        builder.set_verify(SslVerifyMode::NONE);
-
         Ok(Self {
-            connector: builder.build(),
+            connector: legacy_connector()?,
             store: store_builder.build(),
             pinned_der,
         })
     }
 
     pub(super) async fn send(&self, req: SendRequest<'_>) -> Result<wire::Response> {
-        ensure!(req.url.scheme() == "https", "TRASSIR requires HTTPS");
-        let host = req
-            .url
-            .host_str()
-            .ok_or_else(|| anyhow!("TRASSIR HTTPS request failed"))?;
-        let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-        let port = req.url.port_or_known_default().unwrap_or(443);
-
-        let stream = timeout(CONNECT_TIMEOUT, async {
-            let tcp = TcpStream::connect((host_unbracketed, port))
-                .await
-                .map_err(|_| anyhow!("TRASSIR HTTPS request failed"))?;
-            let mut ssl_cfg = self
-                .connector
-                .configure()
-                .map_err(|_| anyhow!("TRASSIR HTTPS request failed"))?;
-            ssl_cfg.set_verify_hostname(false);
-            let ssl = ssl_cfg
-                .into_ssl(host_unbracketed)
-                .map_err(|_| anyhow!("TRASSIR HTTPS request failed"))?;
-            let mut tls =
-                SslStream::new(ssl, tcp).map_err(|_| anyhow!("TRASSIR HTTPS request failed"))?;
-            Pin::new(&mut tls)
-                .connect()
-                .await
-                .map_err(|_| anyhow!("TRASSIR HTTPS request failed"))?;
-            Ok::<_, anyhow::Error>(tls)
-        })
-        .await
-        .map_err(|_| anyhow!("TRASSIR HTTPS request timed out"))??;
-
+        let stream = connect_legacy_tls(&self.connector, req.url).await?;
         verify_peer(stream.ssl(), &self.pinned_der, &self.store)
-            .map_err(|_| anyhow!("TRASSIR HTTPS request failed"))?;
+            .map_err(|_| anyhow!("TRASSIR TLS certificate verification failed"))?;
 
         timeout(
             req.request_timeout,
@@ -130,6 +106,114 @@ impl Client {
         .await
         .map_err(|_| anyhow!("TRASSIR HTTPS request timed out"))?
     }
+}
+
+/// Connects to an HTTPS TRASSIR endpoint over TLS 1.2+ without sending credentials or HTTP bytes
+/// and extracts the server's presented certificate (plus any intermediate chain certs) as PEM.
+pub(crate) async fn probe_peer_certificate(url: &Url) -> Result<PeerCertInfo> {
+    let connector = legacy_connector()?;
+    let mut stream = connect_legacy_tls(&connector, url).await?;
+    let info = {
+        let ssl = stream.ssl();
+        let leaf = ssl
+            .peer_certificate()
+            .ok_or_else(|| anyhow!("missing TRASSIR TLS certificate"))?;
+        let leaf_der = leaf.to_der()?;
+        let digest = leaf.digest(MessageDigest::sha256())?;
+        let mut seen_der = vec![leaf_der];
+        let mut pems = vec![cert_to_pem_trimmed(&leaf)?];
+        if let Some(chain) = ssl.peer_cert_chain() {
+            for cert in chain {
+                let der = cert.to_der()?;
+                if !seen_der.iter().any(|existing| existing == &der) {
+                    seen_der.push(der);
+                    pems.push(cert_to_pem_trimmed(cert)?);
+                }
+            }
+        }
+        PeerCertInfo {
+            ca_pem: format!("{}\n", pems.join("\n")),
+            subject: format_x509_name(leaf.subject_name()),
+            issuer: format_x509_name(leaf.issuer_name()),
+            sha256: format_fingerprint(&digest),
+            not_before: leaf.not_before().to_string(),
+            not_after: leaf.not_after().to_string(),
+            chain_len: pems.len(),
+        }
+    };
+    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+    Ok(info)
+}
+
+fn legacy_connector() -> Result<SslConnector> {
+    let mut builder = SslConnector::builder(SslMethod::tls_client())?;
+    builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+    // Older TRASSIR builds only negotiate static RSA cipher suites with 1024-bit keys.
+    builder.set_cipher_list("DEFAULT:@SECLEVEL=0")?;
+    // Peer certificate trust (exact pin or CA + host) is enforced by verify_peer or explicit probe.
+    builder.set_verify(SslVerifyMode::NONE);
+    Ok(builder.build())
+}
+
+async fn connect_legacy_tls(connector: &SslConnector, url: &Url) -> Result<SslStream<TcpStream>> {
+    ensure!(url.scheme() == "https", "TRASSIR requires HTTPS");
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("TRASSIR HTTPS request failed"))?;
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    timeout(CONNECT_TIMEOUT, async {
+        let tcp = TcpStream::connect((host_unbracketed, port))
+            .await
+            .map_err(|_| anyhow!("TRASSIR TCP connection failed"))?;
+        let mut ssl_cfg = connector
+            .configure()
+            .map_err(|_| anyhow!("TRASSIR TLS handshake failed"))?;
+        ssl_cfg.set_verify_hostname(false);
+        let ssl = ssl_cfg
+            .into_ssl(host_unbracketed)
+            .map_err(|_| anyhow!("TRASSIR TLS handshake failed"))?;
+        let mut tls =
+            SslStream::new(ssl, tcp).map_err(|_| anyhow!("TRASSIR TLS handshake failed"))?;
+        Pin::new(&mut tls)
+            .connect()
+            .await
+            .map_err(|_| anyhow!("TRASSIR TLS handshake failed"))?;
+        Ok::<_, anyhow::Error>(tls)
+    })
+    .await
+    .map_err(|_| anyhow!("TRASSIR HTTPS request timed out"))?
+}
+
+fn cert_to_pem_trimmed(cert: &openssl::x509::X509Ref) -> Result<String> {
+    let pem = String::from_utf8(cert.to_pem()?)
+        .map_err(|_| anyhow!("invalid TRASSIR TLS certificate encoding"))?;
+    Ok(pem.trim_end().to_owned())
+}
+
+fn format_x509_name(name: &X509NameRef) -> String {
+    let parts: Vec<String> = name
+        .entries()
+        .filter_map(|e| {
+            let key = e.object().nid().short_name().ok()?;
+            let val = e.data().as_utf8().ok()?;
+            Some(format!("{key}={val}"))
+        })
+        .collect();
+    if parts.is_empty() {
+        "unknown".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn format_fingerprint(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 fn verify_peer(ssl: &SslRef, pinned_der: &[Vec<u8>], store: &X509Store) -> Result<()> {

@@ -27,6 +27,9 @@
           <button class="nav-item" type="button" data-tab="tokens">
             <span class="dot-icon" aria-hidden="true"></span>Токены MCP
           </button>
+          <button class="nav-item" type="button" data-tab="scheduler">
+            <span class="dot-icon" aria-hidden="true"></span>Планировщик
+          </button>
           <button class="nav-item" type="button" data-tab="telegram">
             <span class="dot-icon" aria-hidden="true"></span>Уведомления ТГ
           </button>
@@ -132,6 +135,7 @@
                       <th scope="col">Адрес VMS</th>
                       <th scope="col">Доступ MCP</th>
                       <th scope="col">Права</th>
+                      <th scope="col">Состояние (опрос)</th>
                       <th scope="col">В реестре</th>
                       <th scope="col">Действия</th>
                     </tr>
@@ -197,6 +201,133 @@
                 <p>Создайте токен для подключения IDE, AI-агента, Open WebUI или скрипта с точными правами.</p>
               </div>
             </section>
+          </section>
+
+          <!-- TAB 2B: SCHEDULER & SNAPSHOTS -->
+          <section id="tab-scheduler" class="tab-view" aria-labelledby="sched-title" hidden>
+            <div class="page-heading heading-row">
+              <div>
+                <h1 id="sched-title" tabindex="-1">Планировщик задач и снимки конфигураций</h1>
+                <p>Фоновый опрос TRASSIR VMS, заполнение кэша опросов, уведомления при инцидентах и ночные бэкапы конфигураций.</p>
+              </div>
+              <div class="actions">
+                <button class="secondary" id="refresh-scheduler" type="button">Обновить</button>
+                <button class="primary" id="add-sched-job" type="button">
+                  <span aria-hidden="true">+</span> Добавить задачу
+                </button>
+              </div>
+            </div>
+            <p class="form-status" id="sched-message" role="status" aria-live="polite"></p>
+            <div class="info-banner mb-15" id="sched-schema-banner" hidden>
+              Для работы планировщика требуется применить миграцию PostgreSQL <code>012_poll_cache_and_scheduler.sql</code>.
+            </div>
+
+            <section class="panel mb-15">
+              <div class="panel-top">
+                <div class="panel-heading">
+                  <h2>Регламентные задачи</h2>
+                  <span class="counter" id="sched-jobs-count">0</span>
+                </div>
+              </div>
+              <div class="table-wrap" id="sched-jobs-wrap" hidden>
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Задача / Тип</th>
+                      <th scope="col">Расписание</th>
+                      <th scope="col">Серверы</th>
+                      <th scope="col">Последний запуск</th>
+                      <th scope="col">Следующий запуск (UTC)</th>
+                      <th scope="col">Статус</th>
+                      <th scope="col">Действия</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sched-jobs-tbody"></tbody>
+                </table>
+              </div>
+              <div class="empty" id="sched-jobs-empty" hidden>
+                <h3>Задач пока нет</h3>
+              </div>
+            </section>
+
+            <section class="panel mb-15">
+              <div class="panel-top">
+                <div class="panel-heading">
+                  <h2>Журнал запусков планировщика</h2>
+                  <span class="counter" id="sched-runs-count">0</span>
+                </div>
+              </div>
+              <div class="table-wrap" id="sched-runs-wrap" hidden>
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Время (UTC)</th>
+                      <th scope="col">Задача</th>
+                      <th scope="col">Триггер</th>
+                      <th scope="col">Статус</th>
+                      <th scope="col">Длительность</th>
+                      <th scope="col">Итог</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sched-runs-tbody"></tbody>
+                </table>
+              </div>
+              <div class="empty" id="sched-runs-empty" hidden>
+                <h3>Запусков ещё не было</h3>
+              </div>
+            </section>
+
+            <div class="sched-grid-2">
+              <section class="panel">
+                <div class="panel-top">
+                  <div class="panel-heading">
+                    <h2>Снимки конфигураций VMS</h2>
+                    <span class="counter" id="sched-vms-snaps-count">0</span>
+                  </div>
+                </div>
+                <div class="table-wrap" id="sched-vms-snaps-wrap" hidden>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th scope="col">Сервер / Дата</th>
+                        <th scope="col">Изменения</th>
+                        <th scope="col">SHA-256</th>
+                        <th scope="col">JSON</th>
+                      </tr>
+                    </thead>
+                    <tbody id="sched-vms-snaps-tbody"></tbody>
+                  </table>
+                </div>
+                <div class="empty" id="sched-vms-snaps-empty" hidden>
+                  <h3>Снимков VMS пока нет</h3>
+                </div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-top">
+                  <div class="panel-heading">
+                    <h2>Снимки реестра trassir_mcp</h2>
+                    <span class="counter" id="sched-reg-snaps-count">0</span>
+                  </div>
+                </div>
+                <div class="table-wrap" id="sched-reg-snaps-wrap" hidden>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th scope="col">Дата (UTC)</th>
+                        <th scope="col">SHA-256</th>
+                        <th scope="col">Размер</th>
+                        <th scope="col">JSON</th>
+                      </tr>
+                    </thead>
+                    <tbody id="sched-reg-snaps-tbody"></tbody>
+                  </table>
+                </div>
+                <div class="empty" id="sched-reg-snaps-empty" hidden>
+                  <h3>Снимков реестра пока нет</h3>
+                </div>
+              </section>
+            </div>
           </section>
 
           <!-- TAB 3: TELEGRAM NOTIFICATIONS -->
@@ -794,6 +925,107 @@
           <div class="dialog-actions">
             <button class="secondary" id="admin-user-cancel" type="button">Отмена</button>
             <button class="primary" id="admin-user-save" type="submit">Сохранить</button>
+          </div>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- MODAL 6: SCHEDULER JOB EDITOR -->
+    <dialog id="sched-dialog" aria-labelledby="sched-dialog-title">
+      <form id="sched-form" method="post" autocomplete="off">
+        <header class="dialog-head">
+          <h2 id="sched-dialog-title">Задача планировщика</h2>
+          <button class="close" id="sched-close" type="button" aria-label="Закрыть">×</button>
+        </header>
+        <div class="dialog-scroll">
+          <fieldset>
+            <legend>Основные параметры</legend>
+            <div class="grid">
+              <div>
+                <label for="sched-name">Название задачи</label>
+                <input id="sched-name" required maxlength="128" placeholder="Мониторинг здоровья серверов" />
+              </div>
+              <div>
+                <label for="sched-action">Тип действия</label>
+                <select id="sched-action">
+                  <option value="fleet_health_watch">fleet_health_watch — Здоровье серверов и кэш /health</option>
+                  <option value="camera_inventory_diff">camera_inventory_diff — Кэш камер/объектов и diff</option>
+                  <option value="vms_events_watcher">vms_events_watcher — Поток событий VMS в Telegram</option>
+                  <option value="trassir_vms_config_backup">trassir_vms_config_backup — Ночной бэкап и diff VMS</option>
+                  <option value="mcp_registry_maintenance">mcp_registry_maintenance — Бэкап реестра MCP и очистка</option>
+                  <option value="vms_user_security_audit">vms_user_security_audit — Аудит пользователей VMS</option>
+                </select>
+              </div>
+              <div class="wide">
+                <label for="sched-desc">Описание</label>
+                <input id="sched-desc" maxlength="512" placeholder="Назначение задачи" />
+              </div>
+              <label class="check"><input id="sched-enabled" type="checkbox" checked />Задача активна</label>
+              <label class="check"><input id="sched-notify-tg" type="checkbox" checked />Отправлять уведомления в Telegram</label>
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Расписание и таймауты</legend>
+            <div class="grid">
+              <div>
+                <label for="sched-kind">Тип расписания</label>
+                <select id="sched-kind">
+                  <option value="interval">interval — каждые N секунд</option>
+                  <option value="cron">cron — 5 полей (UTC+смещение)</option>
+                </select>
+              </div>
+              <div id="sched-interval-box">
+                <label for="sched-interval">Интервал (секунд, мин. 5)</label>
+                <input id="sched-interval" type="number" min="5" max="604800" value="30" />
+              </div>
+              <div id="sched-cron-box" hidden>
+                <label for="sched-cron">Cron-выражение (мин час день мес день_нед)</label>
+                <input id="sched-cron" placeholder="0 3 * * *" autocapitalize="none" spellcheck="false" />
+                <p class="hint">Например: <code>0 3 * * *</code> (03:00), <code>*/15 * * * *</code> (каждые 15 мин).</p>
+              </div>
+              <div>
+                <label for="sched-tz">Часовой пояс (смещение в минутах от UTC)</label>
+                <input id="sched-tz" type="number" min="-720" max="840" value="180" />
+                <p class="hint">180 = UTC+3 (MSK), 0 = UTC.</p>
+              </div>
+              <div>
+                <label for="sched-cooldown">Cooldown повтора алертов (сек)</label>
+                <input id="sched-cooldown" type="number" min="0" max="86400" value="300" />
+              </div>
+              <div>
+                <label for="sched-timeout">Таймаут выполнения (сек)</label>
+                <input id="sched-timeout" type="number" min="5" max="600" value="60" />
+              </div>
+              <div>
+                <label for="sched-tg-chat">Telegram chat_id (опционально)</label>
+                <input id="sched-tg-chat" placeholder="По умолчанию из настроек Telegram" />
+              </div>
+              <div>
+                <label for="sched-tg-thread">Telegram thread_id (опционально)</label>
+                <input id="sched-tg-thread" type="number" placeholder="По умолчанию" />
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Целевые серверы TRASSIR (пусто = все активные серверы)</legend>
+            <div id="sched-servers" class="grant-grid"></div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Параметры действия (JSON)</legend>
+            <textarea id="sched-params" rows="4" spellcheck="false" class="mono-area"></textarea>
+          </fieldset>
+        </div>
+        <footer class="dialog-foot">
+          <div class="actions">
+            <button class="danger" id="delete-sched-btn" type="button" hidden>Удалить</button>
+          </div>
+          <p class="form-status" id="sched-dialog-message" role="status" aria-live="polite"></p>
+          <div class="dialog-actions">
+            <button class="secondary" id="sched-cancel" type="button">Отмена</button>
+            <button class="primary" id="sched-save" type="submit">Сохранить</button>
           </div>
         </footer>
       </form>

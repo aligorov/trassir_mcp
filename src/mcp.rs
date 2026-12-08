@@ -6,12 +6,12 @@ use crate::{
     registry::{Registry, Snapshot},
     telegram::{extract_safe_action_context, ActionOutcome, McpActionEvent, TelegramNotifier},
     trassir::{
-        AddIpDeviceParams, ArchiveCommandParams, CameraRight, ChannelSettingsPatch,
-        ClonePermissionsParams, CreateGroupParams, CreateUserParams, DeployScriptParams,
-        EventStream, ExportVmsConfigParams, HealthSetting, ImportVmsConfigParams, JitExportParams,
-        LocalExportParams, MigrateIpDeviceParams, MoveCameraParams, PtzControlParams, SettingEntry,
-        StreamUrlParams, TrassirManager, UpdateIpDeviceParams, UpdateUserParams,
-        DEFAULT_CAMERA_USER_BASE_RIGHTS,
+        ip_devices, AddIpDeviceParams, ArchiveCommandParams, CacheScope, CameraRight,
+        ChannelSettingsPatch, ClonePermissionsParams, CreateGroupParams, CreateUserParams,
+        DeployScriptParams, EventStream, ExportVmsConfigParams, HealthSetting,
+        ImportVmsConfigParams, JitExportParams, LocalExportParams, MigrateIpDeviceParams,
+        MoveCameraParams, PtzControlParams, SettingEntry, StreamUrlParams, TrassirManager,
+        UpdateIpDeviceParams, UpdateUserParams, DEFAULT_CAMERA_USER_BASE_RIGHTS,
     },
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -31,12 +31,14 @@ use tokio::{task::JoinSet, time::timeout};
 
 tokio::task_local! {
     static ACTIVE_CALLER: CallerContext;
+    static ACTIVE_SNAPSHOT: Snapshot;
 }
 
 #[derive(Clone, Copy)]
 struct CallerContext {
     token_digest: Option<[u8; 32]>,
     transport: &'static str,
+    fresh: bool,
 }
 
 const REGISTRY_UNAVAILABLE: &str = "Не удалось загрузить актуальный реестр серверов из PostgreSQL.";
@@ -46,6 +48,9 @@ const FLEET_NODE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SEARCH_RESULTS: usize = 100;
 const MAX_SCREENSHOTS: usize = 4;
 const MAX_BATCH_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const POLL_CACHE_HEALTH_MAX_AGE_SECS: i64 = 60;
+const POLL_CACHE_CHANNELS_MAX_AGE_SECS: i64 = 180;
+const POLL_CACHE_OBJECTS_MAX_AGE_SECS: i64 = 180;
 
 #[derive(Clone)]
 pub struct TrassirMcpServer {
@@ -66,6 +71,9 @@ pub struct TrassirMcpServer {
 struct ServerInput {
     /// Идентификатор из list_servers.
     server_id: String,
+    /// При true принудительно обходит кэш и читает данные напрямую с TRASSIR.
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -81,6 +89,8 @@ struct UserListInput {
     server_id: String,
     after: Option<String>,
     limit: Option<usize>,
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -228,6 +238,8 @@ struct ChannelInput {
     channel_guid: String,
     /// Поле server_guid исходного сервера сетевого канала, если нужно уточнение.
     source_server_guid: Option<String>,
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -235,6 +247,8 @@ struct ChannelInput {
 struct LocalChannelInput {
     server_id: String,
     channel_guid: String,
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -244,6 +258,8 @@ struct ScreenshotInput {
     channel_guid: String,
     /// Время кадра по правилам TRASSIR. Пример: 2025-04-20T18:30:00.
     timestamp: Option<String>,
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -303,6 +319,8 @@ struct TreeInput {
     root_guid: Option<String>,
     class: Option<String>,
     max_depth: Option<usize>,
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -310,6 +328,8 @@ struct TreeInput {
 struct FleetInput {
     /// Без списка проверяются первые доступные узлы. За раз можно указать до 32.
     server_ids: Option<Vec<String>>,
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -319,6 +339,8 @@ struct SearchInput {
     query: String,
     server_ids: Option<Vec<String>>,
     limit: Option<usize>,
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -336,6 +358,8 @@ struct SettingsReadInput {
     path: String,
     /// Читать ли значения ключей при запросе директории (по умолчанию true для непустых директорий).
     include_values: Option<bool>,
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -610,6 +634,8 @@ struct ScriptListInput {
     server_id: String,
     /// Необязательный фильтр по типу элемента (Script, Rule, Schedule, Loop, EmailAccount).
     item_type: Option<String>,
+    #[serde(default)]
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -686,10 +712,19 @@ impl TrassirMcpServer {
         }
         if let Some(req_ctx) = context {
             if let Some(parts) = req_ctx.extensions.get::<axum::http::request::Parts>() {
+                let fresh = parts
+                    .headers
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| {
+                        let lower = v.to_ascii_lowercase();
+                        lower.contains("no-cache") || lower.contains("no-store")
+                    });
                 if let Some(digest) = parts.extensions.get::<McpTokenDigest>() {
                     return CallerContext {
                         token_digest: Some(digest.0),
                         transport: "http",
+                        fresh,
                     };
                 }
                 if let Some(raw_auth) = parts
@@ -701,6 +736,7 @@ impl TrassirMcpServer {
                     return CallerContext {
                         token_digest: hash_mcp_token(raw_auth),
                         transport: "http",
+                        fresh,
                     };
                 }
             }
@@ -708,6 +744,7 @@ impl TrassirMcpServer {
         CallerContext {
             token_digest: self.stdio_token_digest,
             transport: "stdio",
+            fresh: false,
         }
     }
 
@@ -721,6 +758,9 @@ impl TrassirMcpServer {
     }
 
     async fn raw_snapshot(&self) -> Result<Snapshot, String> {
+        if let Ok(snap) = ACTIVE_SNAPSHOT.try_with(Clone::clone) {
+            return Ok(snap);
+        }
         self.registry
             .load()
             .await
@@ -842,16 +882,17 @@ impl TrassirMcpServer {
         let operation = Operation::for_tool(&tool_name);
         let (server_id, target_summary) = extract_safe_action_context(request.arguments.as_ref());
 
+        let raw_snap = self.registry.load().await.ok();
         let (token_id, caller_label) = match caller.token_digest {
-            Some(digest) => match self.raw_snapshot().await {
-                Ok(snap) => match snap.tokens.get(&digest) {
+            Some(digest) => match raw_snap.as_ref() {
+                Some(snap) => match snap.tokens.get(&digest) {
                     Some(tok) => (
                         Some(tok.id.clone()),
                         format!("Токен: {} ({})", tok.name, tok.token_prefix),
                     ),
                     None => (None, "Отозванный/неизвестный токен".to_owned()),
                 },
-                Err(_) => (None, "Токен MCP".to_owned()),
+                None => (None, "Токен MCP".to_owned()),
             },
             None => (None, "Локальный stdio".to_owned()),
         };
@@ -860,7 +901,13 @@ impl TrassirMcpServer {
         let outcome_res = ACTIVE_CALLER
             .scope(caller, async move {
                 let tcc = ToolCallContext::new(self, request, context);
-                self.tool_router.call(tcc).await
+                if let Some(snap) = raw_snap {
+                    ACTIVE_SNAPSHOT
+                        .scope(snap, self.tool_router.call(tcc))
+                        .await
+                } else {
+                    self.tool_router.call(tcc).await
+                }
             })
             .await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -909,10 +956,12 @@ impl TrassirMcpServer {
         tool_name: String,
         arguments: Option<Map<String, Value>>,
         token_digest: [u8; 32],
+        fresh: bool,
     ) -> Result<CallToolResult, ErrorData> {
         let caller = CallerContext {
             token_digest: Some(token_digest),
             transport: "openapi-rest",
+            fresh,
         };
         let mut req = CallToolRequestParams::new(tool_name);
         if let Some(args) = arguments {
@@ -937,19 +986,21 @@ impl TrassirMcpServer {
         }
     }
 
+    async fn snapshot_for(&self, operation: Operation, server: &str) -> Result<Snapshot, String> {
+        let snap = self.snapshot().await?;
+        snap.policy.require_node(operation, server)?;
+        if operation.is_write() && snap.manager.is_read_only(server).unwrap_or(true) {
+            return Err("Узел настроен только для чтения (read_only).".to_owned());
+        }
+        Ok(snap)
+    }
+
     async fn manager_for(
         &self,
         operation: Operation,
         server: &str,
     ) -> Result<TrassirManager, String> {
-        let Snapshot {
-            manager, policy, ..
-        } = self.snapshot().await?;
-        policy.require_node(operation, server)?;
-        if operation.is_write() && manager.is_read_only(server).unwrap_or(true) {
-            return Err("Узел настроен только для чтения (read_only).".to_owned());
-        }
-        Ok(manager)
+        Ok(self.snapshot_for(operation, server).await?.manager)
     }
 
     async fn analytics_for(
@@ -994,6 +1045,13 @@ impl TrassirMcpServer {
 
 #[derive(Clone, Copy)]
 pub struct McpTokenDigest(pub [u8; 32]);
+
+#[derive(Clone, Copy)]
+pub struct McpCacheBypass(pub bool);
+
+fn caller_wants_fresh(explicit: Option<bool>) -> bool {
+    explicit.unwrap_or(false) || ACTIVE_CALLER.try_with(|c| c.fresh).unwrap_or(false)
+}
 
 fn first_text_content(res: &CallToolResult) -> String {
     res.content
@@ -1116,6 +1174,100 @@ fn channel_by_guid(
 
 #[tool_router]
 impl TrassirMcpServer {
+    async fn channels_for_read(
+        &self,
+        snap: &Snapshot,
+        server_id: &str,
+        fresh: bool,
+    ) -> Result<Vec<Value>, String> {
+        if snap.has_poll_cache && !fresh {
+            if let Ok(map) = self.registry.load_poll_cache(&[server_id.to_owned()]).await {
+                if let Some(entry) = map.get(server_id) {
+                    if entry.channels_is_fresh(POLL_CACHE_CHANNELS_MAX_AGE_SECS) {
+                        if let Some(ts) = entry.channels_polled_at_ms {
+                            if !snap.manager.was_mutated_since(server_id, ts).await {
+                                if let Some(ref channels) = entry.channels {
+                                    return Ok(channels.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        snap.manager
+            .channels_with_fresh(server_id, fresh)
+            .await
+            .map_err(sdk_error)
+    }
+
+    async fn objects_for_read(
+        &self,
+        snap: &Snapshot,
+        server_id: &str,
+        fresh: bool,
+    ) -> Result<Vec<Value>, String> {
+        if snap.has_poll_cache && !fresh {
+            if let Ok(map) = self.registry.load_poll_cache(&[server_id.to_owned()]).await {
+                if let Some(entry) = map.get(server_id) {
+                    if entry.objects_is_fresh(POLL_CACHE_OBJECTS_MAX_AGE_SECS) {
+                        if let Some(ts) = entry.objects_polled_at_ms {
+                            if !snap.manager.was_mutated_since(server_id, ts).await {
+                                if let Some(ref objects) = entry.objects {
+                                    return Ok(objects.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        snap.manager
+            .objects_with_fresh(server_id, fresh)
+            .await
+            .map_err(sdk_error)
+    }
+
+    async fn require_local_channel(
+        &self,
+        snap: &Snapshot,
+        server_id: &str,
+        channel_guid: &str,
+        fresh: bool,
+    ) -> Result<(), String> {
+        let channels = self.channels_for_read(snap, server_id, fresh).await?;
+        let channel = channel_by_guid(channels, channel_guid, None)?;
+        if channel.get("server_guid").is_some() {
+            return Err("Укажите узел, на котором канал виден как локальный.".to_owned());
+        }
+        Ok(())
+    }
+
+    async fn capture_unambiguous(&self, input: &ScreenshotInput) -> Result<Vec<u8>, String> {
+        let snap = self.snapshot().await?;
+        snap.policy
+            .require_node(Operation::Screenshot, &input.server_id)?;
+        let fresh = caller_wants_fresh(input.fresh);
+        self.require_local_channel(&snap, &input.server_id, &input.channel_guid, fresh)
+            .await?;
+        let res = snap
+            .manager
+            .screenshot_with_fresh(
+                &input.server_id,
+                &input.channel_guid,
+                input.timestamp.as_deref(),
+                fresh,
+            )
+            .await
+            .map_err(sdk_error);
+        if res.is_err() {
+            snap.manager
+                .invalidate_cache(&input.server_id, CacheScope::Channels)
+                .await;
+        }
+        res
+    }
+
     #[tool(
         description = "Серверы TRASSIR, включённые в реестр PostgreSQL.",
         annotations(read_only_hint = true)
@@ -1141,9 +1293,31 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ServerInput>,
     ) -> Result<CallToolResult, String> {
-        let health = self
-            .manager_for(Operation::Health, &input.server_id)
-            .await?
+        let fresh = caller_wants_fresh(input.fresh);
+        let snap = self.snapshot().await?;
+        snap.policy
+            .require_node(Operation::Health, &input.server_id)?;
+        if snap.has_poll_cache && !fresh {
+            if let Ok(map) = self
+                .registry
+                .load_poll_cache(std::slice::from_ref(&input.server_id))
+                .await
+            {
+                if let Some(entry) = map.get(&input.server_id) {
+                    if entry.health_ok == Some(true) && entry.health_is_fresh(45) {
+                        if let Some(ts) = entry.health_polled_at_ms {
+                            if !snap.manager.was_mutated_since(&input.server_id, ts).await {
+                                if let Some(ref health) = entry.health {
+                                    return Ok(json_result(health.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let health = snap
+            .manager
             .health(&input.server_id)
             .await
             .map_err(sdk_error)?;
@@ -1158,12 +1332,13 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ServerInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(input.fresh);
+        let snap = self.snapshot().await?;
+        snap.policy
+            .require_node(Operation::Objects, &input.server_id)?;
         let objects = self
-            .manager_for(Operation::Objects, &input.server_id)
-            .await?
-            .objects(&input.server_id)
-            .await
-            .map_err(sdk_error)?;
+            .objects_for_read(&snap, &input.server_id, fresh)
+            .await?;
         Ok(json_result(Value::Array(objects)))
     }
 
@@ -1175,15 +1350,15 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ServerInput>,
     ) -> Result<CallToolResult, String> {
-        let Snapshot {
-            manager, policy, ..
-        } = self.snapshot().await?;
-        policy.require_channel_list(Operation::ListChannels, &input.server_id)?;
-        let mut channels = manager
-            .channels(&input.server_id)
-            .await
-            .map_err(sdk_error)?;
-        policy.filter_channels(Operation::ListChannels, &input.server_id, &mut channels);
+        let fresh = caller_wants_fresh(input.fresh);
+        let snap = self.snapshot().await?;
+        snap.policy
+            .require_channel_list(Operation::ListChannels, &input.server_id)?;
+        let mut channels = self
+            .channels_for_read(&snap, &input.server_id, fresh)
+            .await?;
+        snap.policy
+            .filter_channels(Operation::ListChannels, &input.server_id, &mut channels);
         Ok(json_result(
             json!({ "channels": channels, "count": channels.len() }),
         ))
@@ -1197,19 +1372,18 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ChannelInput>,
     ) -> Result<CallToolResult, String> {
-        let Snapshot {
-            manager, policy, ..
-        } = self.snapshot().await?;
-        policy.require_channel_lookup(
+        let fresh = caller_wants_fresh(input.fresh);
+        let snap = self.snapshot().await?;
+        snap.policy.require_channel_lookup(
             &input.server_id,
             &input.channel_guid,
             input.source_server_guid.as_deref(),
         )?;
-        let mut channels = manager
-            .channels(&input.server_id)
-            .await
-            .map_err(sdk_error)?;
-        policy.filter_channels(Operation::ChannelInfo, &input.server_id, &mut channels);
+        let mut channels = self
+            .channels_for_read(&snap, &input.server_id, fresh)
+            .await?;
+        snap.policy
+            .filter_channels(Operation::ChannelInfo, &input.server_id, &mut channels);
         channel_by_guid(
             channels,
             &input.channel_guid,
@@ -1226,10 +1400,7 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ScreenshotInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::Screenshot, &input.server_id)
-            .await?;
-        let bytes = capture_unambiguous(&manager, &input).await?;
+        let bytes = self.capture_unambiguous(&input).await?;
         Ok(CallToolResult::success(vec![image_content(&bytes)]))
     }
 
@@ -1399,12 +1570,14 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<UserListInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(input.fresh);
         self.manager_for(Operation::ListUsers, &input.server_id)
             .await?
-            .user_list(
+            .user_list_with_fresh(
                 &input.server_id,
                 input.after.as_deref(),
                 input.limit.unwrap_or(10),
+                fresh,
             )
             .await
             .map(json_result)
@@ -1419,9 +1592,10 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<UserDetailsInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(None);
         self.manager_for(Operation::UserDetails, &input.server_id)
             .await?
-            .user_get_details(&input.server_id, &input.user_id)
+            .user_get_details_with_fresh(&input.server_id, &input.user_id, fresh)
             .await
             .map(json_result)
             .map_err(sdk_error)
@@ -1500,12 +1674,14 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<UserListInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(input.fresh);
         self.manager_for(Operation::ListGroups, &input.server_id)
             .await?
-            .group_list(
+            .group_list_with_fresh(
                 &input.server_id,
                 input.after.as_deref(),
                 input.limit.unwrap_or(10),
+                fresh,
             )
             .await
             .map(json_result)
@@ -1747,8 +1923,19 @@ impl TrassirMcpServer {
         annotations(read_only_hint = true)
     )]
     async fn server_reload_config(&self) -> Result<CallToolResult, String> {
-        let Snapshot { policy, .. } = self.snapshot().await?;
-        Ok(json_result(json!({"revision": policy.revision})))
+        let mut snap = self
+            .registry
+            .reload_forced()
+            .await
+            .map_err(|_| REGISTRY_UNAVAILABLE.to_owned())?;
+        let caller = self.current_caller(None);
+        if let Some(digest) = caller.token_digest {
+            let Some(tok) = snap.tokens.get(&digest).cloned() else {
+                return Err("Токен доступа MCP недействителен, отозван или истёк.".to_owned());
+            };
+            snap.policy = snap.policy.scoped_for_token(Some(&tok));
+        }
+        Ok(json_result(json!({"revision": snap.policy.revision})))
     }
 
     #[tool(
@@ -1767,12 +1954,14 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<LocalChannelInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::ChannelSettings, &input.server_id)
+        let fresh = caller_wants_fresh(input.fresh);
+        let snap = self.snapshot().await?;
+        snap.policy
+            .require_node(Operation::ChannelSettings, &input.server_id)?;
+        self.require_local_channel(&snap, &input.server_id, &input.channel_guid, fresh)
             .await?;
-        require_local_channel(&manager, &input.server_id, &input.channel_guid).await?;
-        manager
-            .channel_get_settings(&input.server_id, &input.channel_guid)
+        snap.manager
+            .channel_get_settings_with_fresh(&input.server_id, &input.channel_guid, fresh)
             .await
             .map(json_result)
             .map_err(sdk_error)
@@ -1786,12 +1975,14 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ServerInput>,
     ) -> Result<CallToolResult, String> {
-        self.manager_for(Operation::DeviceList, &input.server_id)
-            .await?
-            .ip_device_list(&input.server_id)
-            .await
-            .map(json_result)
-            .map_err(sdk_error)
+        let fresh = caller_wants_fresh(input.fresh);
+        let snap = self.snapshot().await?;
+        snap.policy
+            .require_node(Operation::DeviceList, &input.server_id)?;
+        let objects = self
+            .objects_for_read(&snap, &input.server_id, fresh)
+            .await?;
+        ip_devices(objects).map(json_result).map_err(sdk_error)
     }
 
     #[tool(
@@ -1802,9 +1993,10 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ServerInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(input.fresh);
         self.manager_for(Operation::DeviceDrivers, &input.server_id)
             .await?
-            .ip_device_drivers(&input.server_id)
+            .ip_device_drivers_with_fresh(&input.server_id, fresh)
             .await
             .map(json_result)
             .map_err(sdk_error)
@@ -1818,12 +2010,13 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<TreeInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(input.fresh);
+        let snap = self.snapshot().await?;
+        snap.policy
+            .require_node(Operation::Objects, &input.server_id)?;
         let objects = self
-            .manager_for(Operation::Objects, &input.server_id)
-            .await?
-            .objects(&input.server_id)
-            .await
-            .map_err(sdk_error)?;
+            .objects_for_read(&snap, &input.server_id, fresh)
+            .await?;
         inventory::object_tree(
             objects,
             input.root_guid.as_deref(),
@@ -1859,17 +2052,9 @@ impl TrassirMcpServer {
         let mut outcomes = Vec::new();
         let mut used_bytes = 0;
         for (index, item) in input.items.iter().enumerate() {
-            let result = match self
-                .manager_for(Operation::Screenshot, &item.server_id)
-                .await
-            {
-                Ok(manager) => {
-                    match timeout(FLEET_NODE_TIMEOUT, capture_unambiguous(&manager, item)).await {
-                        Ok(result) => result,
-                        Err(_) => Err("Истекло время запроса кадра.".to_owned()),
-                    }
-                }
-                Err(error) => Err(error),
+            let result = match timeout(FLEET_NODE_TIMEOUT, self.capture_unambiguous(item)).await {
+                Ok(result) => result,
+                Err(_) => Err("Истекло время запроса кадра.".to_owned()),
             };
             match result {
                 Ok(bytes) if used_bytes + bytes.len() <= MAX_BATCH_IMAGE_BYTES => {
@@ -1899,12 +2084,64 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<FleetInput>,
     ) -> Result<CallToolResult, String> {
-        let Snapshot {
-            manager, policy, ..
-        } = self.snapshot().await?;
-        let (nodes, truncated) =
-            fleet_nodes(&manager, &policy, Operation::Health, input.server_ids)?;
-        let results = read_fleet(&manager, nodes, Operation::Health).await?;
+        let fresh = caller_wants_fresh(input.fresh);
+        let snap = self.snapshot().await?;
+        let (nodes, truncated) = fleet_nodes(
+            &snap.manager,
+            &snap.policy,
+            Operation::Health,
+            input.server_ids,
+        )?;
+
+        let mut results: Vec<(String, Result<Value, String>)> = Vec::with_capacity(nodes.len());
+        let mut live_nodes = Vec::new();
+
+        if snap.has_poll_cache && !fresh {
+            let poll_map = self
+                .registry
+                .load_poll_cache(&nodes)
+                .await
+                .unwrap_or_default();
+            for id in nodes {
+                let mut used_cache = false;
+                if let Some(entry) = poll_map.get(&id) {
+                    if entry.health_is_fresh(POLL_CACHE_HEALTH_MAX_AGE_SECS) {
+                        if let Some(ts) = entry.health_polled_at_ms {
+                            if !snap.manager.was_mutated_since(&id, ts).await {
+                                match entry.health_ok {
+                                    Some(true) if entry.health.is_some() => {
+                                        results
+                                            .push((id.clone(), Ok(entry.health.clone().unwrap())));
+                                        used_cache = true;
+                                    }
+                                    Some(false) => {
+                                        let msg = entry.health_error.clone().unwrap_or_else(|| {
+                                            "Сервер недоступен (по данным последнего опроса)."
+                                                .to_owned()
+                                        });
+                                        results.push((id.clone(), Err(msg)));
+                                        used_cache = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if !used_cache {
+                    live_nodes.push(id);
+                }
+            }
+        } else {
+            live_nodes = nodes;
+        }
+
+        if !live_nodes.is_empty() {
+            let live_results = read_fleet(&snap.manager, live_nodes, Operation::Health).await?;
+            results.extend(live_results);
+        }
+        results.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+
         let reachable = results.iter().filter(|(_, result)| result.is_ok()).count();
         let unavailable = results.len() - reachable;
         let servers: Vec<_> = results
@@ -1936,12 +2173,53 @@ impl TrassirMcpServer {
             ));
         }
         let query = query.to_lowercase();
-        let Snapshot {
-            manager, policy, ..
-        } = self.snapshot().await?;
-        let (nodes, truncated_nodes) =
-            fleet_nodes(&manager, &policy, Operation::ListChannels, input.server_ids)?;
-        let results = read_fleet(&manager, nodes, Operation::ListChannels).await?;
+        let fresh = caller_wants_fresh(input.fresh);
+        let snap = self.snapshot().await?;
+        let (nodes, truncated_nodes) = fleet_nodes(
+            &snap.manager,
+            &snap.policy,
+            Operation::ListChannels,
+            input.server_ids,
+        )?;
+
+        let mut results: Vec<(String, Result<Value, String>)> = Vec::with_capacity(nodes.len());
+        let mut live_nodes = Vec::new();
+
+        if snap.has_poll_cache && !fresh {
+            let poll_map = self
+                .registry
+                .load_poll_cache(&nodes)
+                .await
+                .unwrap_or_default();
+            for id in nodes {
+                let mut used_cache = false;
+                if let Some(entry) = poll_map.get(&id) {
+                    if entry.channels_is_fresh(POLL_CACHE_CHANNELS_MAX_AGE_SECS) {
+                        if let Some(ts) = entry.channels_polled_at_ms {
+                            if !snap.manager.was_mutated_since(&id, ts).await {
+                                if let Some(ref chs) = entry.channels {
+                                    results.push((id.clone(), Ok(Value::Array(chs.clone()))));
+                                    used_cache = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !used_cache {
+                    live_nodes.push(id);
+                }
+            }
+        } else {
+            live_nodes = nodes;
+        }
+
+        if !live_nodes.is_empty() {
+            let live_results =
+                read_fleet(&snap.manager, live_nodes, Operation::ListChannels).await?;
+            results.extend(live_results);
+        }
+        results.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+
         let mut matches = Vec::new();
         let mut errors = Vec::new();
         let mut truncated_results = false;
@@ -1954,7 +2232,8 @@ impl TrassirMcpServer {
                 }
                 Ok(_) => return Err("Получен некорректный список каналов.".to_owned()),
             };
-            policy.filter_channels(Operation::ListChannels, &id, &mut channels);
+            snap.policy
+                .filter_channels(Operation::ListChannels, &id, &mut channels);
             for channel in channels {
                 let found = ["guid", "name"].iter().any(|key| {
                     channel
@@ -1985,9 +2264,10 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<SettingsReadInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(input.fresh);
         self.manager_for(Operation::SettingsRead, &input.server_id)
             .await?
-            .settings_read(&input.server_id, &input.path, input.include_values)
+            .settings_read_with_fresh(&input.server_id, &input.path, input.include_values, fresh)
             .await
             .map(json_result)
             .map_err(sdk_error)
@@ -2086,11 +2366,12 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ChannelSetSettingsInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::ChannelSetSettings, &input.server_id)
+        let snap = self
+            .snapshot_for(Operation::ChannelSetSettings, &input.server_id)
             .await?;
-        require_local_channel(&manager, &input.server_id, &input.channel_guid).await?;
-        manager
+        self.require_local_channel(&snap, &input.server_id, &input.channel_guid, false)
+            .await?;
+        snap.manager
             .channel_set_settings(
                 &input.server_id,
                 &input.channel_guid,
@@ -2125,9 +2406,10 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<IpDeviceIdInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(None);
         self.manager_for(Operation::DeviceSettings, &input.server_id)
             .await?
-            .ip_device_get_settings(&input.server_id, &input.device_guid)
+            .ip_device_get_settings_with_fresh(&input.server_id, &input.device_guid, fresh)
             .await
             .map(json_result)
             .map_err(sdk_error)
@@ -2229,11 +2511,12 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<CameraMoveInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::CameraMove, &input.server_id)
+        let snap = self
+            .snapshot_for(Operation::CameraMove, &input.server_id)
             .await?;
-        require_local_channel(&manager, &input.server_id, &input.channel_guid).await?;
-        manager
+        self.require_local_channel(&snap, &input.server_id, &input.channel_guid, false)
+            .await?;
+        snap.manager
             .camera_move(
                 &input.server_id,
                 MoveCameraParams {
@@ -2315,11 +2598,12 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<StreamUrlInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::ChannelStreamUrl, &input.server_id)
+        let snap = self
+            .snapshot_for(Operation::ChannelStreamUrl, &input.server_id)
             .await?;
-        require_local_channel(&manager, &input.server_id, &input.channel_guid).await?;
-        manager
+        self.require_local_channel(&snap, &input.server_id, &input.channel_guid, false)
+            .await?;
+        snap.manager
             .channel_stream_url(
                 &input.server_id,
                 StreamUrlParams {
@@ -2344,11 +2628,12 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ArchiveStatusInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::ArchiveStatus, &input.server_id)
+        let snap = self
+            .snapshot_for(Operation::ArchiveStatus, &input.server_id)
             .await?;
-        require_local_channel(&manager, &input.server_id, &input.channel_guid).await?;
-        manager
+        self.require_local_channel(&snap, &input.server_id, &input.channel_guid, false)
+            .await?;
+        snap.manager
             .archive_status(
                 &input.server_id,
                 &input.channel_guid,
@@ -2368,13 +2653,14 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ArchivePlaybackInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::ArchivePlaybackControl, &input.server_id)
+        let snap = self
+            .snapshot_for(Operation::ArchivePlaybackControl, &input.server_id)
             .await?;
         if let Some(ref ch) = input.channel_guid {
-            require_local_channel(&manager, &input.server_id, ch).await?;
+            self.require_local_channel(&snap, &input.server_id, ch, false)
+                .await?;
         }
-        manager
+        snap.manager
             .archive_playback_control(
                 &input.server_id,
                 ArchiveCommandParams {
@@ -2402,11 +2688,12 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ArchiveExportLocalInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::ArchiveExportLocal, &input.server_id)
+        let snap = self
+            .snapshot_for(Operation::ArchiveExportLocal, &input.server_id)
             .await?;
-        require_local_channel(&manager, &input.server_id, &input.channel_guid).await?;
-        manager
+        self.require_local_channel(&snap, &input.server_id, &input.channel_guid, false)
+            .await?;
+        snap.manager
             .archive_export_local(
                 &input.server_id,
                 LocalExportParams {
@@ -2452,11 +2739,12 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ArchiveJitExportInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::ArchiveJitExport, &input.server_id)
+        let snap = self
+            .snapshot_for(Operation::ArchiveJitExport, &input.server_id)
             .await?;
-        require_local_channel(&manager, &input.server_id, &input.resource_guid).await?;
-        manager
+        self.require_local_channel(&snap, &input.server_id, &input.resource_guid, false)
+            .await?;
+        snap.manager
             .archive_jit_export(
                 &input.server_id,
                 JitExportParams {
@@ -2481,11 +2769,12 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<PtzControlInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::PtzControl, &input.server_id)
+        let snap = self
+            .snapshot_for(Operation::PtzControl, &input.server_id)
             .await?;
-        require_local_channel(&manager, &input.server_id, &input.channel_guid).await?;
-        manager
+        self.require_local_channel(&snap, &input.server_id, &input.channel_guid, false)
+            .await?;
+        snap.manager
             .ptz_execute(
                 &input.server_id,
                 PtzControlParams {
@@ -2514,10 +2803,11 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<PtzPresetInput>,
     ) -> Result<CallToolResult, String> {
-        let manager = self
-            .manager_for(Operation::PtzPreset, &input.server_id)
+        let snap = self
+            .snapshot_for(Operation::PtzPreset, &input.server_id)
             .await?;
-        require_local_channel(&manager, &input.server_id, &input.channel_guid).await?;
+        self.require_local_channel(&snap, &input.server_id, &input.channel_guid, false)
+            .await?;
         let command = match input.action.as_str() {
             "goto" | "preset_goto" => "preset_goto",
             "save" | "preset_save" => "preset_save",
@@ -2526,7 +2816,7 @@ impl TrassirMcpServer {
             _ => return Err("Укажите действие: goto, save, delete или patrol_start.".to_owned()),
         }
         .to_owned();
-        manager
+        snap.manager
             .ptz_execute(
                 &input.server_id,
                 PtzControlParams {
@@ -2555,9 +2845,10 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ScriptListInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(input.fresh);
         self.manager_for(Operation::ScriptList, &input.server_id)
             .await?
-            .script_list(&input.server_id, input.item_type.as_deref())
+            .script_list_with_fresh(&input.server_id, input.item_type.as_deref(), fresh)
             .await
             .map(json_result)
             .map_err(sdk_error)
@@ -2571,9 +2862,10 @@ impl TrassirMcpServer {
         &self,
         Parameters(input): Parameters<ScriptIdInput>,
     ) -> Result<CallToolResult, String> {
+        let fresh = caller_wants_fresh(None);
         self.manager_for(Operation::ScriptInspect, &input.server_id)
             .await?
-            .script_inspect(&input.server_id, &input.script_guid)
+            .script_inspect_with_fresh(&input.server_id, &input.script_guid, fresh)
             .await
             .map(json_result)
             .map_err(sdk_error)
@@ -2679,34 +2971,6 @@ impl TrassirMcpServer {
             .map(json_result)
             .map_err(sdk_error)
     }
-}
-
-async fn capture_unambiguous(
-    manager: &TrassirManager,
-    input: &ScreenshotInput,
-) -> Result<Vec<u8>, String> {
-    require_local_channel(manager, &input.server_id, &input.channel_guid).await?;
-    manager
-        .screenshot(
-            &input.server_id,
-            &input.channel_guid,
-            input.timestamp.as_deref(),
-        )
-        .await
-        .map_err(sdk_error)
-}
-
-async fn require_local_channel(
-    manager: &TrassirManager,
-    server_id: &str,
-    channel_guid: &str,
-) -> Result<(), String> {
-    let channels = manager.channels(server_id).await.map_err(sdk_error)?;
-    let channel = channel_by_guid(channels, channel_guid, None)?;
-    if channel.get("server_guid").is_some() {
-        return Err("Укажите узел, на котором канал виден как локальный.".to_owned());
-    }
-    Ok(())
 }
 
 #[tool_handler(router = self.tool_router)]

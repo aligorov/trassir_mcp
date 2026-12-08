@@ -9,7 +9,11 @@ use tokio::sync::mpsc;
 
 const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 const TELEGRAM_TIMEOUT: Duration = Duration::from_secs(8);
+const TELEGRAM_PHOTO_TIMEOUT: Duration = Duration::from_secs(15);
 const NOTIFY_QUEUE_CAPACITY: usize = 256;
+const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
+const TELEGRAM_MAX_CAPTION_CHARS: usize = 1024;
+const TELEGRAM_MAX_RETRY_AFTER_SECS: u64 = 15;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct TelegramSettings {
@@ -375,13 +379,138 @@ pub fn format_vms_event_message(
     lines.join("\n")
 }
 
+pub fn truncate_telegram_html(html: &str, max_chars: usize) -> String {
+    if html.chars().count() <= max_chars {
+        return html.to_string();
+    }
+    let suffix = "\n…";
+    let reserve = 32usize;
+    let budget = max_chars.saturating_sub(reserve).max(16);
+    let mut out = String::with_capacity(html.len().min(max_chars * 4));
+    for (kept_lines, line) in html.split('\n').enumerate() {
+        let next_chars = if kept_lines == 0 {
+            line.chars().count()
+        } else {
+            out.chars().count() + 1 + line.chars().count()
+        };
+        if next_chars > budget {
+            break;
+        }
+        if kept_lines > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if out.is_empty() {
+        for (taken, (idx, _ch)) in html.char_indices().enumerate() {
+            if taken >= budget {
+                out.push_str(&html[..idx]);
+                break;
+            }
+        }
+        if let Some(lt) = out.rfind('<') {
+            if !out[lt..].contains('>') {
+                out.truncate(lt);
+            }
+        }
+        if let Some(amp) = out.rfind('&') {
+            if !out[amp..].contains(';') {
+                out.truncate(amp);
+            }
+        }
+    }
+    out.push_str(suffix);
+    for tag in ["pre", "code", "b", "i"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let opens = out.matches(&open).count();
+        let closes = out.matches(&close).count();
+        for _ in closes..opens {
+            if out.chars().count() + close.chars().count() <= max_chars {
+                out.push_str(&close);
+            }
+        }
+    }
+    out
+}
+
 pub fn build_telegram_client() -> Result<Client> {
     Client::builder()
         .https_only(true)
-        .timeout(TELEGRAM_TIMEOUT)
+        .timeout(TELEGRAM_PHOTO_TIMEOUT)
         .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| anyhow!("Не удалось инициализировать HTTPS-клиент Telegram"))
+}
+
+fn validate_telegram_target<'a>(
+    bot_token: &'a str,
+    chat_id: &'a str,
+) -> Result<(&'a str, &'a str)> {
+    let trimmed_token = bot_token.trim();
+    ensure!(
+        !trimmed_token.is_empty()
+            && !trimmed_token
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace()),
+        "Токен Telegram-бота не задан или содержит недопустимые символы"
+    );
+    let trimmed_chat = chat_id.trim();
+    ensure!(
+        !trimmed_chat.is_empty(),
+        "Не указан chat_id группы или канала Telegram"
+    );
+    Ok((trimmed_token, trimmed_chat))
+}
+
+async fn post_telegram_with_429_retry<F>(build_req: F) -> Result<()>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    for attempt in 0..=1 {
+        let response = build_req()
+            .timeout(TELEGRAM_TIMEOUT.max(TELEGRAM_PHOTO_TIMEOUT))
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    anyhow!("Telegram API не ответил вовремя")
+                } else {
+                    anyhow!("Ошибка сети при обращении к Telegram API")
+                }
+            })?;
+        let status = response.status();
+        let retry_header = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let body: Value = response
+            .json()
+            .await
+            .unwrap_or_else(|_| json!({"ok": false}));
+        let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if status.is_success() && ok {
+            return Ok(());
+        }
+        if status.as_u16() == 429 && attempt == 0 {
+            let retry_after = body
+                .get("parameters")
+                .and_then(|p| p.get("retry_after"))
+                .and_then(Value::as_u64)
+                .or(retry_header)
+                .unwrap_or(2)
+                .clamp(1, TELEGRAM_MAX_RETRY_AFTER_SECS);
+            tokio::time::sleep(Duration::from_secs(retry_after)).await;
+            continue;
+        }
+        let desc = body
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("Telegram отклонил запрос");
+        return Err(anyhow!("Telegram API ({}): {desc}", status.as_u16()));
+    }
+    Err(anyhow!("Telegram API отклонил запрос после повтора"))
 }
 
 pub async fn send_telegram_message(
@@ -410,58 +539,120 @@ pub async fn send_telegram_message_with_base(
     thread_id: Option<i64>,
     html_text: &str,
 ) -> Result<()> {
-    let trimmed_token = bot_token.trim();
-    ensure!(
-        !trimmed_token.is_empty()
-            && !trimmed_token
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace()),
-        "Токен Telegram-бота не задан или содержит недопустимые символы"
-    );
-    let trimmed_chat = chat_id.trim();
-    ensure!(
-        !trimmed_chat.is_empty(),
-        "Не указан chat_id группы или канала Telegram"
-    );
+    let (trimmed_token, trimmed_chat) = validate_telegram_target(bot_token, chat_id)?;
     let url = format!(
         "{}/bot{trimmed_token}/sendMessage",
         api_base.trim_end_matches('/')
     );
+    let safe_text = truncate_telegram_html(html_text, TELEGRAM_MAX_MESSAGE_CHARS);
     let mut payload = serde_json::Map::new();
     payload.insert("chat_id".into(), json!(trimmed_chat));
-    payload.insert("text".into(), json!(html_text));
+    payload.insert("text".into(), json!(safe_text));
     payload.insert("parse_mode".into(), json!("HTML"));
     payload.insert("disable_web_page_preview".into(), json!(true));
     if let Some(tid) = thread_id.filter(|&id| id > 0) {
         payload.insert("message_thread_id".into(), json!(tid));
     }
+    let body = Value::Object(payload);
+    post_telegram_with_429_retry(|| client.post(&url).json(&body)).await
+}
 
-    let response = client
-        .post(&url)
-        .json(&Value::Object(payload))
-        .send()
-        .await
-        .map_err(|err| {
-            if err.is_timeout() {
-                anyhow!("Telegram API не ответил вовремя")
-            } else {
-                anyhow!("Ошибка сети при обращении к Telegram API")
-            }
-        })?;
-    let status = response.status();
-    let body: Value = response
-        .json()
-        .await
-        .unwrap_or_else(|_| json!({"ok": false}));
-    let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    if status.is_success() && ok {
-        return Ok(());
+pub async fn send_telegram_photo(
+    client: &Client,
+    bot_token: &str,
+    chat_id: &str,
+    thread_id: Option<i64>,
+    jpeg_bytes: &[u8],
+    caption_html: &str,
+) -> Result<()> {
+    send_telegram_photo_with_base(
+        client,
+        TELEGRAM_API_BASE,
+        bot_token,
+        chat_id,
+        thread_id,
+        jpeg_bytes,
+        caption_html,
+    )
+    .await
+}
+
+fn build_photo_multipart(
+    boundary: &str,
+    chat_id: &str,
+    thread_id: Option<i64>,
+    caption_html: &str,
+    jpeg_bytes: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(jpeg_bytes.len() + caption_html.len() + 512);
+    let push_field = |buf: &mut Vec<u8>, name: &str, value: &str| {
+        buf.extend_from_slice(b"--");
+        buf.extend_from_slice(boundary.as_bytes());
+        buf.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(b"\"\r\n\r\n");
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    };
+    push_field(&mut out, "chat_id", chat_id);
+    push_field(&mut out, "caption", caption_html);
+    push_field(&mut out, "parse_mode", "HTML");
+    if let Some(tid) = thread_id.filter(|&id| id > 0) {
+        push_field(&mut out, "message_thread_id", &tid.to_string());
     }
-    let desc = body
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("Telegram отклонил запрос");
-    Err(anyhow!("Telegram API ({}): {desc}", status.as_u16()))
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(
+        b"\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"snapshot.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n",
+    );
+    out.extend_from_slice(jpeg_bytes);
+    out.extend_from_slice(b"\r\n--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"--\r\n");
+    out
+}
+
+pub async fn send_telegram_photo_with_base(
+    client: &Client,
+    api_base: &str,
+    bot_token: &str,
+    chat_id: &str,
+    thread_id: Option<i64>,
+    jpeg_bytes: &[u8],
+    caption_html: &str,
+) -> Result<()> {
+    let (trimmed_token, trimmed_chat) = validate_telegram_target(bot_token, chat_id)?;
+    ensure!(
+        !jpeg_bytes.is_empty(),
+        "Пустой снимок для отправки в Telegram"
+    );
+    let mut rnd = [0u8; 8];
+    let _ = getrandom::fill(&mut rnd);
+    let mut hex = String::with_capacity(16);
+    for b in rnd {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    let boundary = format!("----trassir-mcp-{hex}");
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let safe_caption = truncate_telegram_html(caption_html, TELEGRAM_MAX_CAPTION_CHARS);
+    let body = build_photo_multipart(
+        &boundary,
+        trimmed_chat,
+        thread_id,
+        &safe_caption,
+        jpeg_bytes,
+    );
+    let url = format!(
+        "{}/bot{trimmed_token}/sendPhoto",
+        api_base.trim_end_matches('/')
+    );
+    post_telegram_with_429_retry(|| {
+        client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, &content_type)
+            .body(body.clone())
+    })
+    .await
 }
 
 #[derive(Clone)]
@@ -699,5 +890,81 @@ mod tests {
         assert!(reqs[0].contains("POST /bot999888:SUPERSECRET/sendMessage"));
         assert!(reqs[0].contains("\"message_thread_id\":42"));
         assert!(reqs[0].contains("\"chat_id\":\"-100123\""));
+    }
+
+    #[tokio::test]
+    async fn send_telegram_retries_once_on_429_and_sends_photo() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for (status, body) in [
+                (
+                    "429 Too Many Requests",
+                    r#"{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":1}}"#,
+                ),
+                ("200 OK", r#"{"ok":true}"#),
+                ("200 OK", r#"{"ok":true}"#),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let content_len = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw).to_string();
+                let first_line = req_str.lines().next().unwrap_or("").to_string();
+                paths.push(first_line);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+            paths
+        });
+
+        let client = Client::new();
+        let base = format!("http://{addr}");
+        send_telegram_message_with_base(&client, &base, "111:SECRET", "-100", None, "hello")
+            .await
+            .unwrap();
+        send_telegram_photo_with_base(
+            &client,
+            &base,
+            "111:SECRET",
+            "-100",
+            Some(9),
+            &[0xff, 0xd8, 0xff, 0xe0],
+            "<b>snap</b>",
+        )
+        .await
+        .unwrap();
+
+        let paths = server.await.unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].contains("/sendMessage"));
+        assert!(paths[1].contains("/sendMessage"));
+        assert!(paths[2].contains("/sendPhoto"));
     }
 }

@@ -706,6 +706,136 @@ fn add_admin_users_and_docs_paths(paths: &mut Map<String, Value>, err: &Map<Stri
     );
 }
 
+fn add_admin_scheduler_paths(paths: &mut Map<String, Value>, err: &Map<String, Value>) {
+    let r = |code: &str| err.get(code).cloned().unwrap_or(Value::Null);
+    paths.insert(
+        "/api/scheduler/jobs".into(),
+        json!({
+            "get": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "listSchedulerJobs",
+                "summary": "Список регламентных задач планировщика",
+                "responses": {
+                    "200": { "description": "Флаг готовности схемы 012 и массив задач." }
+                }
+            },
+            "post": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "createSchedulerJob",
+                "summary": "Создать новую задачу планировщика",
+                "requestBody": {
+                    "required": true,
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SchedulerJobInput" } } }
+                },
+                "responses": { "201": { "description": "ID созданной задачи." }, "400": r("400"), "403": r("403") }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/scheduler/jobs/{id}".into(),
+        json!({
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "patch": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "updateSchedulerJob",
+                "summary": "Изменить параметры или расписание задачи",
+                "requestBody": {
+                    "required": true,
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SchedulerJobInput" } } }
+                },
+                "responses": { "200": { "description": "Задача обновлена." }, "400": r("400"), "403": r("403"), "404": r("404") }
+            },
+            "delete": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "deleteSchedulerJob",
+                "summary": "Удалить пользовательскую задачу планировщика",
+                "description": "Системные задачи со slug удалить нельзя — используйте отключение enabled=false.",
+                "responses": { "200": { "description": "Удалено." }, "400": r("400"), "403": r("403"), "404": r("404") }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/scheduler/jobs/{id}/run".into(),
+        json!({
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "post": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "runSchedulerJob",
+                "summary": "Немедленный внеочередной запуск задачи",
+                "responses": { "200": { "description": "Результат выполнения RunJobOutcome." }, "403": r("403"), "409": { "description": "Задача уже выполняется или не найдена." } }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/scheduler/runs".into(),
+        json!({
+            "get": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "listSchedulerRuns",
+                "summary": "История запусков планировщика",
+                "parameters": [
+                    { "name": "job_id", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 300 } }
+                ],
+                "responses": { "200": { "description": "Массив запусков." } }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/scheduler/snapshots/vms".into(),
+        json!({
+            "get": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "listVmsSnapshots",
+                "summary": "Список сохранённых снимков конфигураций VMS",
+                "parameters": [
+                    { "name": "server_id", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200 } }
+                ],
+                "responses": { "200": { "description": "Метаданные снимков VMS." } }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/scheduler/snapshots/vms/{id}".into(),
+        json!({
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "get": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "getVmsSnapshot",
+                "summary": "Скачать JSON-снимок конфигурации VMS по ID",
+                "responses": { "200": { "description": "JSON конфигурации VMS." }, "404": r("404") }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/scheduler/snapshots/registry".into(),
+        json!({
+            "get": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "listRegistrySnapshots",
+                "summary": "Список снимков реестра MCP (без секретов)",
+                "parameters": [
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100 } }
+                ],
+                "responses": { "200": { "description": "Метаданные снимков реестра MCP." } }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/scheduler/snapshots/registry/{id}".into(),
+        json!({
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "get": {
+                "tags": ["Планировщик и снимки"],
+                "operationId": "getRegistrySnapshot",
+                "summary": "Скачать JSON-снимок реестра trassir_mcp (совместим с /api/config/import)",
+                "responses": { "200": { "description": "JSON-пакет ConfigBundle." }, "404": r("404") }
+            }
+        }),
+    );
+}
+
 fn admin_schemas() -> Value {
     let mut map = Map::new();
     map.insert("LoginRequest".into(), json!({
@@ -768,9 +898,25 @@ fn admin_schemas() -> Value {
             "id": { "type": "string" }, "name": { "type": "string" }, "url": { "type": "string" },
             "username": { "type": "string" }, "enabled": { "type": "boolean" }, "read_only": { "type": "boolean" },
             "screenshot_profile": { "type": "string" },
-            "operations": { "type": "array", "items": { "type": "string" } }
+            "operations": { "type": "array", "items": { "type": "string" } },
+            "poll_status": { "$ref": "#/components/schemas/ServerPollStatus" }
         }
     }));
+    map.insert(
+        "ServerPollStatus".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "server_id": { "type": "string" },
+                "health_ok": { "type": ["boolean", "null"] },
+                "health": { "type": ["object", "null"] },
+                "health_error": { "type": ["string", "null"] },
+                "health_polled_at": { "type": ["string", "null"] },
+                "channels_count": { "type": ["integer", "null"] },
+                "objects_count": { "type": ["integer", "null"] }
+            }
+        }),
+    );
     map.insert("ServerInput".into(), json!({
         "type": "object", "required": ["name", "url", "username", "enabled", "read_only", "screenshot_profile"],
         "properties": {
@@ -905,6 +1051,40 @@ fn admin_schemas() -> Value {
         }),
     );
     map.insert(
+        "SchedulerJobInput".into(),
+        json!({
+            "type": "object",
+            "required": ["name", "action_kind", "schedule_kind"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "action_kind": {
+                    "type": "string",
+                    "enum": [
+                        "fleet_health_watch",
+                        "camera_inventory_diff",
+                        "vms_events_watcher",
+                        "trassir_vms_config_backup",
+                        "mcp_registry_maintenance",
+                        "vms_user_security_audit"
+                    ]
+                },
+                "enabled": { "type": "boolean" },
+                "schedule_kind": { "type": "string", "enum": ["interval", "cron"] },
+                "interval_secs": { "type": ["integer", "null"], "minimum": 5 },
+                "cron_expr": { "type": ["string", "null"], "description": "5-польное выражение cron (мин час день мес день_нед)." },
+                "tz_offset_mins": { "type": "integer", "description": "Смещение от UTC в минутах (по умолчанию 180 для MSK)." },
+                "server_ids": { "type": "array", "items": { "type": "string" } },
+                "params": { "type": "object" },
+                "cooldown_secs": { "type": "integer" },
+                "timeout_secs": { "type": "integer" },
+                "notify_telegram": { "type": "boolean" },
+                "telegram_chat_id": { "type": ["string", "null"] },
+                "telegram_thread_id": { "type": ["integer", "null"] }
+            }
+        }),
+    );
+    map.insert(
         "ErrorResponse".into(),
         json!({
             "type": "object", "required": ["error"],
@@ -922,6 +1102,7 @@ pub fn build_admin_openapi_spec(origin: &str) -> Value {
     add_admin_auth_and_servers_paths(&mut paths, err);
     add_admin_tokens_and_tg_paths(&mut paths, err);
     add_admin_users_and_docs_paths(&mut paths, err);
+    add_admin_scheduler_paths(&mut paths, err);
 
     json!({
         "openapi": "3.1.0",
@@ -942,6 +1123,7 @@ pub fn build_admin_openapi_spec(origin: &str) -> Value {
             { "name": "Уведомления Telegram", "description": "Бот, группа, топики (message_thread_id), правила по действиям, тест и события VMS." },
             { "name": "Администраторы", "description": "Управление пользователями веб-панели (только superadmin)." },
             { "name": "Резервная копия", "description": "Экспорт и импорт настроек trassir_mcp (серверы, токены, Telegram) в JSON." },
+            { "name": "Планировщик и снимки", "description": "Фоновые задачи мониторинга/бэкапа VMS, история запусков, кэш опросов и снимки конфигураций." },
             { "name": "Журнал и OpenAPI", "description": "Журнал аудита и спецификации OpenAPI 3.1.0 на русском." }
         ],
         "security": [{ "bearerAuth": [] }],
@@ -990,5 +1172,7 @@ mod tests {
         assert!(admin["paths"]["/api/tokens"]["post"].is_object());
         assert!(admin["paths"]["/api/telegram/rules"]["post"].is_object());
         assert!(admin["paths"]["/api/admin-users"]["post"].is_object());
+        assert!(admin["paths"]["/api/scheduler/jobs"]["get"].is_object());
+        assert!(admin["paths"]["/api/scheduler/jobs/{id}/run"]["post"].is_object());
     }
 }
