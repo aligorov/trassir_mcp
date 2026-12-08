@@ -8,7 +8,7 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'"
     />
-    <title>Реестр серверов · TRASSIR MCP</title>
+    <title>Панель управления · TRASSIR MCP</title>
     <link rel="stylesheet" href="/app.css" />
     <script src="/app.js" defer></script>
   </head>
@@ -20,108 +20,118 @@
           <span class="brand-mark" aria-hidden="true"></span>TRASSIR
           <span>MCP</span>
         </div>
-        <nav aria-label="Настройки">
-          <span class="nav-item" aria-current="page"
-            ><span class="stack-icon" aria-hidden="true"></span>Серверы</span
-          >
+        <nav id="main-nav" aria-label="Настройки" hidden>
+          <button class="nav-item" type="button" data-tab="servers" aria-current="page">
+            <span class="stack-icon" aria-hidden="true"></span>Серверы VMS
+          </button>
+          <button class="nav-item" type="button" data-tab="tokens">
+            <span class="dot-icon" aria-hidden="true"></span>Токены MCP
+          </button>
+          <button class="nav-item" type="button" data-tab="telegram">
+            <span class="dot-icon" aria-hidden="true"></span>Уведомления ТГ
+          </button>
+          <button class="nav-item" type="button" data-tab="admins" id="nav-admins">
+            <span class="dot-icon" aria-hidden="true"></span>Администраторы
+          </button>
+          <button class="nav-item" type="button" data-tab="audit">
+            <span class="dot-icon" aria-hidden="true"></span>Журнал аудита
+          </button>
+          <button class="nav-item" type="button" data-tab="backup" id="nav-backup">
+            <span class="dot-icon" aria-hidden="true"></span>Резервная копия
+          </button>
+          <button class="nav-item" type="button" data-tab="openapi">
+            <span class="dot-icon" aria-hidden="true"></span>OpenAPI (RU)
+          </button>
         </nav>
-        <button class="signout" id="logout" type="button" hidden>Выйти</button>
+        <div class="rail-footer">
+          <div class="whoami" id="whoami" hidden>
+            <strong id="whoami-name"></strong>
+            <span id="whoami-role"></span>
+          </div>
+          <button class="signout" id="logout" type="button" hidden>Выйти</button>
+        </div>
       </aside>
+
       <main id="main" tabindex="-1">
         <div class="workspace">
           <div class="topline">
-            <span>Панель управления</span><span aria-hidden="true">/</span
-            ><strong>Реестр подключений</strong>
+            <span>Панель управления</span><span aria-hidden="true">/</span>
+            <strong id="topline-title">Вход в реестр</strong>
           </div>
-          <noscript
-            ><p>
-              Для панели настроек включите JavaScript в браузере.
-            </p></noscript
-          >
+          <noscript>
+            <p>Для панели настроек включите JavaScript в браузере.</p>
+          </noscript>
+
+          <!-- LOGIN VIEW -->
           <section id="login-view" aria-labelledby="login-title">
             <div class="page-heading">
-              <h1 id="login-title">Вход в реестр</h1>
-              <p>
-                Введите токен администратора для управления подключениями
-                TRASSIR.
-              </p>
+              <h1 id="login-title">Вход в панель TRASSIR MCP</h1>
+              <p>Войдите по логину и паролю администратора или по резервному CLI-токену.</p>
             </div>
             <div class="auth-card">
-              <form id="login-form" method="post" autocomplete="off">
-                <label for="token">Токен администратора</label>
-                <input
-                  id="token"
-                  type="password"
-                  required
-                  autocomplete="off"
-                  spellcheck="false"
-                  autocapitalize="none"
-                />
-                <p
-                  class="form-status"
-                  id="login-message"
-                  role="status"
-                  aria-live="polite"
-                ></p>
-                <button class="primary" id="login-submit" type="submit">
-                  Войти
+              <div class="auth-tabs" role="tablist" aria-label="Способ входа">
+                <button class="tab-btn active" type="button" id="auth-mode-user" role="tab" aria-selected="true">
+                  Логин и пароль
                 </button>
+                <button class="tab-btn" type="button" id="auth-mode-cli" role="tab" aria-selected="false">
+                  CLI-токен
+                </button>
+              </div>
+
+              <form id="login-password-form" method="post" autocomplete="off">
+                <label for="login-username">Логин администратора</label>
+                <input id="login-username" required autocomplete="username" autocapitalize="none" spellcheck="false" />
+                <label for="login-password">Пароль</label>
+                <input id="login-password" type="password" required autocomplete="current-password" />
+                <p class="form-status" id="login-user-message" role="status" aria-live="polite"></p>
+                <button class="primary" id="login-user-submit" type="submit">Войти</button>
               </form>
+
+              <form id="login-form" method="post" autocomplete="off" hidden>
+                <label for="token">Резервный токен CLI (43 символа)</label>
+                <input id="token" type="password" required autocomplete="off" spellcheck="false" autocapitalize="none" />
+                <p class="form-status" id="login-message" role="status" aria-live="polite"></p>
+                <button class="primary" id="login-submit" type="submit">Войти по токену</button>
+              </form>
+
               <details class="token-help">
-                <summary>Как получить токен</summary>
-                <p>
-                  В каталоге проекта выполните команду. Она выпустит новый токен
-                  и отзовёт предыдущий.
-                </p>
+                <summary>Как создать первого админа или CLI-токен</summary>
+                <p>Создать администратора с паролем (роль <code>superadmin</code>):</p>
+                <pre><code>docker compose exec -T admin trassir_mcp admin user --socket-dir /var/run/postgresql --username admin --password "ВашНадёжныйПароль" --role superadmin</code></pre>
+                <p>Или выпустить резервный одноразовый CLI-токен:</p>
                 <pre><code>docker compose exec -T admin trassir_mcp admin token --socket-dir /var/run/postgresql</code></pre>
               </details>
             </div>
           </section>
-          <section id="registry-view" aria-labelledby="registry-title" hidden>
+
+          <!-- TAB 1: SERVERS -->
+          <section id="tab-servers" class="tab-view" aria-labelledby="registry-title" hidden>
             <div class="page-heading heading-row">
               <div>
-                <h1 id="registry-title" tabindex="-1">Серверы</h1>
-                <p>Подключения TRASSIR VMS и права доступа MCP.</p>
+                <h1 id="registry-title" tabindex="-1">Серверы TRASSIR VMS</h1>
+                <p>Регистрация узлов VMS, проверка TLS и настройка разрешённых операций (<span id="ops-count-label">58</span> действий).</p>
               </div>
               <button class="primary" id="add" type="button">
                 <span aria-hidden="true">+</span> Добавить сервер
               </button>
             </div>
-            <p
-              class="form-status"
-              id="registry-message"
-              role="status"
-              aria-live="polite"
-            ></p>
+            <p class="form-status" id="registry-message" role="status" aria-live="polite"></p>
             <section class="panel" aria-labelledby="table-title">
               <div class="panel-top">
                 <div class="panel-heading">
                   <h2 id="table-title">Подключения</h2>
-                  <span
-                    class="counter"
-                    id="count"
-                    aria-label="Количество подключений"
-                    >0</span
-                  >
+                  <span class="counter" id="count" aria-label="Количество подключений">0</span>
                 </div>
-                <button class="secondary" id="refresh" type="button">
-                  Обновить
-                </button>
+                <button class="secondary" id="refresh" type="button">Обновить</button>
               </div>
-              <div
-                class="table-wrap"
-                id="table-wrap"
-                role="region"
-                aria-label="Таблица подключений"
-                tabindex="0"
-                hidden
-              >
+              <div class="table-wrap" id="table-wrap" role="region" aria-label="Таблица подключений" tabindex="0" hidden>
                 <table>
                   <thead>
                     <tr>
                       <th scope="col">Сервер</th>
                       <th scope="col">Адрес VMS</th>
                       <th scope="col">Доступ MCP</th>
+                      <th scope="col">Права</th>
                       <th scope="col">В реестре</th>
                       <th scope="col">Действия</th>
                     </tr>
@@ -130,80 +140,398 @@
                 </table>
               </div>
               <div class="empty" id="empty" hidden>
-                <span class="empty-mark" aria-hidden="true"
-                  ><span class="stack-icon"></span
-                ></span>
+                <span class="empty-mark" aria-hidden="true"><span class="stack-icon"></span></span>
                 <h3>Подключений пока нет</h3>
                 <p>Добавьте адрес сервера и учётные данные VMS.</p>
               </div>
             </section>
           </section>
+
+          <!-- TAB 2: MCP TOKENS -->
+          <section id="tab-tokens" class="tab-view" aria-labelledby="tokens-title" hidden>
+            <div class="page-heading heading-row">
+              <div>
+                <h1 id="tokens-title" tabindex="-1">Токены доступа к MCP</h1>
+                <p>Выпуск Bearer-токенов (<code>tmcp_...</code>) с ограничением по серверам, действиям и режимом чтения.</p>
+              </div>
+              <button class="primary" id="add-token" type="button">
+                <span aria-hidden="true">+</span> Создать токен MCP
+              </button>
+            </div>
+
+            <div class="info-banner">
+              <div>
+                <strong>Подключение клиентов к HTTP MCP и OpenAPI:</strong>
+                <code>http://127.0.0.1:8766/mcp</code> · REST/OpenAPI:
+                <code>http://127.0.0.1:8766/openapi.json</code> · stdio:
+                <code>trassir_mcp --token tmcp_...</code>
+              </div>
+            </div>
+
+            <p class="form-status" id="tokens-message" role="status" aria-live="polite"></p>
+            <section class="panel" aria-labelledby="tokens-table-title">
+              <div class="panel-top">
+                <div class="panel-heading">
+                  <h2 id="tokens-table-title">Активные и отозванные токены</h2>
+                  <span class="counter" id="tokens-count">0</span>
+                </div>
+                <button class="secondary" id="refresh-tokens" type="button">Обновить</button>
+              </div>
+              <div class="table-wrap" id="tokens-table-wrap" hidden>
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Токен</th>
+                      <th scope="col">Серверы</th>
+                      <th scope="col">Действия</th>
+                      <th scope="col">Режим</th>
+                      <th scope="col">Статус</th>
+                      <th scope="col">Управление</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tokens-tbody"></tbody>
+                </table>
+              </div>
+              <div class="empty" id="tokens-empty" hidden>
+                <h3>Токенов MCP пока нет</h3>
+                <p>Создайте токен для подключения IDE, AI-агента, Open WebUI или скрипта с точными правами.</p>
+              </div>
+            </section>
+          </section>
+
+          <!-- TAB 3: TELEGRAM NOTIFICATIONS -->
+          <section id="tab-telegram" class="tab-view" aria-labelledby="tg-title" hidden>
+            <div class="page-heading heading-row">
+              <div>
+                <h1 id="tg-title" tabindex="-1">Уведомления в Telegram</h1>
+                <p>Настройка бота, группы, топика форума по умолчанию и маршрутизации действий по разным топикам.</p>
+              </div>
+              <button class="secondary" id="test-tg-btn" type="button">Отправить тест в ТГ</button>
+            </div>
+            <p class="form-status" id="tg-message" role="status" aria-live="polite"></p>
+
+            <section class="panel tg-panel">
+              <div class="panel-top">
+                <h2>Базовые настройки Telegram-бота и чата</h2>
+              </div>
+              <form id="tg-settings-form" class="panel-body" autocomplete="off">
+                <div class="grid">
+                  <label class="check wide">
+                    <input id="tg-enabled" type="checkbox" />Включить отправку уведомлений в Telegram
+                  </label>
+                  <div>
+                    <label for="tg-bot-token">Токен бота (@BotFather)</label>
+                    <input id="tg-bot-token" type="password" placeholder="123456789:ABC..." autocomplete="new-password" />
+                    <p class="hint" id="tg-token-hint"></p>
+                    <label class="check clear" id="tg-clear-token-label" hidden>
+                      <input id="tg-clear-token" type="checkbox" />Удалить сохранённый токен бота
+                    </label>
+                  </div>
+                  <div>
+                    <label for="tg-chat-id">ID группы / чата по умолчанию</label>
+                    <input id="tg-chat-id" placeholder="-1001234567890" spellcheck="false" />
+                    <p class="hint">ID супергруппы начинается с -100... Добавьте бота в группу администратором.</p>
+                  </div>
+                  <div>
+                    <label for="tg-thread-id">ID топика по умолчанию (message_thread_id)</label>
+                    <input id="tg-thread-id" type="number" min="1" placeholder="Например, 42 (пусто — общий чат)" />
+                    <p class="hint">Для форумов Telegram: откройте топик и скопируйте числовой ID темы.</p>
+                  </div>
+                  <div>
+                    <label>Какие исходы MCP отправлять (если нет спец. правил)</label>
+                    <div class="inline-checks">
+                      <label class="check"><input id="tg-on-success" type="checkbox" checked />Успех</label>
+                      <label class="check"><input id="tg-on-denied" type="checkbox" checked />Отказ</label>
+                      <label class="check"><input id="tg-on-error" type="checkbox" checked />Ошибка</label>
+                    </div>
+                  </div>
+                </div>
+
+                <fieldset class="subfieldset">
+                  <legend>Мониторинг критических событий серверов TRASSIR VMS</legend>
+                  <div class="grid">
+                    <label class="check wide">
+                      <input id="tg-vms-enabled" type="checkbox" />Опрашивать серверы TRASSIR на критические события (входы, ошибки, потеря сигнала)
+                    </label>
+                    <div>
+                      <label for="tg-vms-types">Фильтры типов событий VMS (через запятую)</label>
+                      <input id="tg-vms-types" placeholder="Login Failed, Login Successful, Health Turns Bad, Signal Lost" />
+                    </div>
+                    <div>
+                      <label for="tg-vms-thread">Отдельный топик для событий VMS (thread_id)</label>
+                      <input id="tg-vms-thread" type="number" min="1" placeholder="По умолчанию — общий топик" />
+                    </div>
+                    <div>
+                      <label for="tg-vms-interval">Интервал опроса VMS (сек, 5–300)</label>
+                      <input id="tg-vms-interval" type="number" min="5" max="300" value="15" />
+                    </div>
+                  </div>
+                </fieldset>
+
+                <div class="panel-actions">
+                  <button class="primary" id="tg-save-btn" type="submit">Сохранить настройки Telegram</button>
+                </div>
+              </form>
+            </section>
+
+            <section class="panel mt-15">
+              <div class="panel-top">
+                <div class="panel-heading">
+                  <h2>Правила маршрутизации «действие → группа / топик»</h2>
+                  <span class="counter" id="tg-rules-count">0</span>
+                </div>
+                <button class="primary" id="add-tg-rule" type="button">+ Добавить правило</button>
+              </div>
+              <div class="panel-note">
+                Когда добавлено хотя бы одно активное правило, уведомления MCP отправляются в соответствии со всеми подходящими правилами (можно разнести права пользователей, камеры и отказы доступа по разным топикам форума).
+              </div>
+              <div class="table-wrap" id="tg-rules-wrap" hidden>
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Приоритет</th>
+                      <th scope="col">Правило</th>
+                      <th scope="col">Условие</th>
+                      <th scope="col">Чат / Топик</th>
+                      <th scope="col">Статус</th>
+                      <th scope="col">Действия</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tg-rules-tbody"></tbody>
+                </table>
+              </div>
+              <div class="empty" id="tg-rules-empty" hidden>
+                <h3>Правил маршрутизации нет</h3>
+                <p>Сейчас уведомления идут в группу и топик по умолчанию. Добавьте правило, чтобы направлять разные действия в отдельные топики.</p>
+              </div>
+            </section>
+          </section>
+
+          <!-- TAB 4: ADMIN USERS -->
+          <section id="tab-admins" class="tab-view" aria-labelledby="admins-title" hidden>
+            <div class="page-heading heading-row">
+              <div>
+                <h1 id="admins-title" tabindex="-1">Администраторы панели</h1>
+                <p>Учётные записи с входом по логину/паролю, ролями доступа и сменой пароля.</p>
+              </div>
+              <button class="primary" id="add-admin-user" type="button">+ Добавить администратора</button>
+            </div>
+            <p class="form-status" id="admins-message" role="status" aria-live="polite"></p>
+
+            <section class="panel mb-15" id="own-password-panel" hidden>
+              <div class="panel-top"><h2>Смена собственного пароля</h2></div>
+              <form id="own-password-form" class="panel-body grid" autocomplete="off">
+                <div>
+                  <label for="own-cur-pass">Текущий пароль</label>
+                  <input id="own-cur-pass" type="password" required autocomplete="current-password" />
+                </div>
+                <div>
+                  <label for="own-new-pass">Новый пароль (мин. 8 символов)</label>
+                  <input id="own-new-pass" type="password" required minlength="8" autocomplete="new-password" />
+                </div>
+                <div class="wide panel-actions">
+                  <button class="secondary" type="submit">Обновить мой пароль</button>
+                </div>
+              </form>
+            </section>
+
+            <section class="panel" id="admin-users-panel">
+              <div class="panel-top">
+                <div class="panel-heading">
+                  <h2>Пользователи веб-панели</h2>
+                  <span class="counter" id="admins-count">0</span>
+                </div>
+                <button class="secondary" id="refresh-admins" type="button">Обновить</button>
+              </div>
+              <div class="table-wrap" id="admins-table-wrap" hidden>
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Логин</th>
+                      <th scope="col">Имя</th>
+                      <th scope="col">Роль</th>
+                      <th scope="col">Последний вход</th>
+                      <th scope="col">Статус</th>
+                      <th scope="col">Действия</th>
+                    </tr>
+                  </thead>
+                  <tbody id="admins-tbody"></tbody>
+                </table>
+              </div>
+              <div class="empty" id="admins-empty" hidden>
+                <h3>Администраторы с паролем ещё не созданы</h3>
+                <p>Вы вошли по CLI-токену. Нажмите «+ Добавить администратора», чтобы настроить вход по логину и паролю.</p>
+              </div>
+            </section>
+          </section>
+
+          <!-- TAB 5: AUDIT LOG -->
+          <section id="tab-audit" class="tab-view" aria-labelledby="audit-title" hidden>
+            <div class="page-heading heading-row">
+              <div>
+                <h1 id="audit-title" tabindex="-1">Журнал аудита панели и Telegram</h1>
+                <p>Входы, изменения серверов, операции с токенами MCP и рассылка уведомлений.</p>
+              </div>
+              <button class="secondary" id="refresh-audit" type="button">Обновить журнал</button>
+            </div>
+            <p class="form-status" id="audit-message" role="status" aria-live="polite"></p>
+            <section class="panel">
+              <div class="panel-top">
+                <div class="panel-heading">
+                  <h2>Последние 200 записей</h2>
+                  <span class="counter" id="audit-count">0</span>
+                </div>
+              </div>
+              <div class="table-wrap" id="audit-wrap" hidden>
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Время (UTC)</th>
+                      <th scope="col">Инициатор</th>
+                      <th scope="col">Раздел</th>
+                      <th scope="col">Действие</th>
+                      <th scope="col">Цель</th>
+                      <th scope="col">Статус</th>
+                      <th scope="col">Детали</th>
+                    </tr>
+                  </thead>
+                  <tbody id="audit-tbody"></tbody>
+                </table>
+              </div>
+              <div class="empty" id="audit-empty" hidden>
+                <h3>Записей пока нет</h3>
+              </div>
+            </section>
+          </section>
+
+          <!-- TAB 6: CONFIG BACKUP (EXPORT / IMPORT) -->
+          <section id="tab-backup" class="tab-view" aria-labelledby="backup-title" hidden>
+            <div class="page-heading">
+              <h1 id="backup-title" tabindex="-1">Импорт и экспорт настроек</h1>
+              <p>Резервное копирование и перенос конфигурации <code>trassir_mcp</code> (серверы VMS, права, токены MCP и правила Telegram) между установками.</p>
+            </div>
+            <p class="form-status" id="backup-message" role="status" aria-live="polite"></p>
+
+            <section class="panel mb-15">
+              <div class="panel-top">
+                <h2>Экспорт настроек <code>trassir_mcp</code> в JSON</h2>
+              </div>
+              <div class="panel-body">
+                <label class="check">
+                  <input id="backup-include-secrets" type="checkbox" />
+                  Включать секреты (пароли VMS, сертификаты CA PEM, токен бота Telegram и хэши токенов MCP для 1-в-1 переноса)
+                </label>
+                <p class="hint">
+                  Без галочки файл безопасен для хранения в репозитории или передачи, но при импорте нового сервера потребуется указать пароль, а токены MCP — перевыпустить.
+                </p>
+                <div class="actions mt-08">
+                  <button class="primary" id="backup-export-download" type="button">Скачать JSON-бэкап</button>
+                  <button class="secondary" id="backup-export-preview" type="button">Показать JSON ниже</button>
+                  <button class="secondary" id="backup-export-copy" type="button">Копировать JSON</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel mb-15">
+              <div class="panel-top">
+                <h2>Импорт настроек <code>trassir_mcp</code> из JSON</h2>
+              </div>
+              <div class="panel-body">
+                <div class="grid">
+                  <div>
+                    <label for="backup-file-input">Загрузить файл (.json)</label>
+                    <input id="backup-file-input" type="file" accept=".json,application/json" />
+                  </div>
+                  <div>
+                    <label for="backup-import-mode">Режим импорта</label>
+                    <select id="backup-import-mode">
+                      <option value="merge" selected>Объединить и обновить (merge)</option>
+                      <option value="replace">Полная замена реестра (replace)</option>
+                    </select>
+                  </div>
+                  <div class="wide">
+                    <label class="check">
+                      <input id="backup-recreate-tokens" type="checkbox" />
+                      Перевыпустить новые секреты <code>tmcp_...</code> для токенов, у которых в файле нет хэша
+                    </label>
+                  </div>
+                  <div class="wide">
+                    <label for="backup-json-text">Содержимое JSON-конфигурации (<code>trassir_mcp.config.v1</code>)</label>
+                    <textarea id="backup-json-text" rows="10" spellcheck="false" autocapitalize="none" placeholder='{"format":"trassir_mcp.config.v1","version":1,...}'></textarea>
+                  </div>
+                </div>
+                <div class="panel-actions">
+                  <button class="secondary" id="backup-dry-run-btn" type="button">Проверить (Dry-Run)</button>
+                  <button class="primary" id="backup-import-btn" type="button">Применить импорт</button>
+                </div>
+                <div id="backup-report" class="mt-1" hidden></div>
+              </div>
+            </section>
+
+            <div class="info-banner">
+              <strong>Бэкап настроек самих серверов TRASSIR VMS:</strong> для выгрузки и восстановления конфигурации камер, каналов, разделов <code>/settings/...</code> и скриптов TRASSIR используйте MCP-инструменты <code>settings_export</code> и <code>settings_import</code> (или REST <code>POST /tools/settings_export</code> / <code>POST /tools/settings_import</code>), а также CLI <code>trassir_mcp admin export</code> / <code>admin import</code>.
+            </div>
+          </section>
+
+          <!-- TAB 7: OPENAPI (RU) -->
+          <section id="tab-openapi" class="tab-view" aria-labelledby="openapi-title" hidden>
+            <div class="page-heading heading-row">
+              <div>
+                <h1 id="openapi-title" tabindex="-1">OpenAPI 3.1.0 документация (на русском)</h1>
+                <p>Подробное описание всех HTTP MCP / REST инструментов и Admin REST API на русском языке.</p>
+              </div>
+              <div class="actions">
+                <button class="secondary" id="openapi-copy" type="button">Копировать JSON</button>
+                <button class="primary" id="openapi-download" type="button">Скачать openapi.json</button>
+              </div>
+            </div>
+            <div class="openapi-toolbar">
+              <div class="auth-tabs" role="tablist">
+                <button class="tab-btn active" type="button" id="spec-mode-mcp">HTTP MCP и REST Инструменты (:8766)</button>
+                <button class="tab-btn" type="button" id="spec-mode-admin">Admin REST API (:8765)</button>
+              </div>
+              <input id="openapi-filter" type="search" placeholder="Поиск по пути, названию или описанию..." />
+            </div>
+            <p class="form-status" id="openapi-message" role="status" aria-live="polite"></p>
+            <div class="info-banner" id="openapi-overview"></div>
+            <div id="openapi-groups" class="openapi-groups"></div>
+          </section>
         </div>
       </main>
     </div>
+
+    <!-- MODAL 1: SERVER EDITOR -->
     <dialog id="editor" aria-labelledby="editor-title">
       <form id="server-form" method="post" autocomplete="off">
         <header class="dialog-head">
           <h2 id="editor-title">Добавить сервер</h2>
-          <button class="close" id="close" type="button" aria-label="Закрыть">
-            ×
-          </button>
+          <button class="close" id="close" type="button" aria-label="Закрыть">×</button>
         </header>
         <div class="dialog-scroll">
           <fieldset>
             <legend>Подключение</legend>
             <div class="grid">
               <div>
-                <label for="server-name">Название</label
-                ><input id="server-name" required placeholder="Склад" />
+                <label for="server-name">Название</label>
+                <input id="server-name" required placeholder="Склад" />
               </div>
               <div>
-                <label for="server-id">Идентификатор</label
-                ><input
-                  id="server-id"
-                  required
-                  maxlength="128"
-                  placeholder="warehouse-01"
-                  autocomplete="off"
-                  autocapitalize="none"
-                  spellcheck="false"
-                  aria-describedby="id-help"
-                />
-                <p class="hint" id="id-help">
-                  Латиница или цифры в начале, далее также точка, дефис и
-                  подчёркивание.
-                </p>
+                <label for="server-id">Идентификатор</label>
+                <input id="server-id" required maxlength="128" placeholder="warehouse-01" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="id-help" />
+                <p class="hint" id="id-help"></p>
               </div>
               <div class="wide">
-                <label for="server-url">Адрес HTTPS</label
-                ><input
-                  id="server-url"
-                  type="url"
-                  required
-                  placeholder="https://vms.example.org:8080"
-                  autocapitalize="none"
-                  spellcheck="false"
-                />
+                <label for="server-url">Адрес HTTPS</label>
+                <input id="server-url" type="url" required placeholder="https://vms.example.org:8080" autocapitalize="none" spellcheck="false" />
                 <p class="hint">Укажите адрес без пути и параметров.</p>
               </div>
               <div>
-                <label for="username">Логин VMS</label
-                ><input
-                  id="username"
-                  required
-                  autocomplete="off"
-                  autocapitalize="none"
-                  spellcheck="false"
-                />
+                <label for="username">Логин VMS</label>
+                <input id="username" required autocomplete="off" autocapitalize="none" spellcheck="false" />
               </div>
               <div>
-                <label for="password">Пароль VMS</label
-                ><input
-                  id="password"
-                  type="password"
-                  autocomplete="new-password"
-                  aria-describedby="password-help"
-                />
+                <label for="password">Пароль VMS</label>
+                <input id="password" type="password" autocomplete="new-password" aria-describedby="password-help" />
                 <p class="hint" id="password-help"></p>
               </div>
             </div>
@@ -211,17 +539,11 @@
           <fieldset>
             <legend>Режим работы</legend>
             <div class="grid">
-              <label class="check"
-                ><input id="enabled" type="checkbox" checked />Включить сервер в
-                реестре</label
-              >
-              <label class="check"
-                ><input id="read-only" type="checkbox" checked />Только
-                чтение</label
-              >
+              <label class="check"><input id="enabled" type="checkbox" checked />Включить сервер в реестре</label>
+              <label class="check"><input id="read-only" type="checkbox" checked />Только чтение</label>
               <div class="wide">
-                <label for="screenshot-profile">Профиль скриншота</label
-                ><select id="screenshot-profile">
+                <label for="screenshot-profile">Профиль скриншота</label>
+                <select id="screenshot-profile">
                   <option value="dssl_query">DSSL · параметр channel</option>
                   <option value="legacy_path">Legacy · GUID в пути</option>
                   <option value="v2_bearer">SDK v2 · Bearer</option>
@@ -230,69 +552,248 @@
             </div>
           </fieldset>
           <details class="form-section" id="access-details">
-            <summary>Права MCP на весь сервер</summary>
+            <summary>Права MCP на весь сервер (<span id="srv-ops-count">58</span> действий)</summary>
             <div class="section-body">
-              <p class="hint">
-                Выберите операции для всего узла. Без выданных прав MCP не видит
-                новый сервер. Права на отдельные каналы настраиваются отдельно.
-              </p>
-              <div class="grant-grid" id="operations"></div>
+              <div class="preset-bar">
+                <button class="small-button" type="button" id="srv-ops-all">Выбрать все</button>
+                <button class="small-button" type="button" id="srv-ops-ro">Только чтение</button>
+                <button class="small-button" type="button" id="srv-ops-none">Сбросить</button>
+              </div>
+              <div id="operations"></div>
             </div>
           </details>
           <details class="form-section" id="extra-details">
-            <summary>Дополнительные параметры</summary>
+            <summary>Дополнительные параметры (SDK пароль, CA, сборка)</summary>
             <div class="section-body grid">
-              <div>
-                <label for="vms-build">Сборка VMS</label
-                ><input id="vms-build" />
-              </div>
-              <div>
-                <label for="vms-platform">Платформа VMS</label
-                ><input id="vms-platform" />
-              </div>
+              <div><label for="vms-build">Сборка VMS</label><input id="vms-build" /></div>
+              <div><label for="vms-platform">Платформа VMS</label><input id="vms-platform" /></div>
               <div class="wide">
-                <label for="sdk-password">Пароль SDK</label
-                ><input
-                  id="sdk-password"
-                  type="password"
-                  autocomplete="new-password"
-                  aria-describedby="sdk-help"
-                />
+                <label for="sdk-password">Пароль SDK</label>
+                <input id="sdk-password" type="password" autocomplete="new-password" aria-describedby="sdk-help" />
                 <p class="hint" id="sdk-help"></p>
-                <label class="check clear" id="clear-sdk-label" hidden
-                  ><input id="clear-sdk" type="checkbox" />Удалить сохранённый
-                  пароль SDK</label
-                >
+                <label class="check clear" id="clear-sdk-label" hidden>
+                  <input id="clear-sdk" type="checkbox" />Удалить сохранённый пароль SDK
+                </label>
               </div>
               <div class="wide">
-                <label for="ca-pem"
-                  >Доверенный сертификат CA в формате PEM</label
-                ><textarea
-                  id="ca-pem"
-                  rows="4"
-                  spellcheck="false"
-                  autocapitalize="none"
-                  aria-describedby="ca-help"
-                ></textarea>
+                <label for="ca-pem">Доверенный сертификат CA или сервера (PEM)</label>
+                <textarea id="ca-pem" rows="4" spellcheck="false" autocapitalize="none" aria-describedby="ca-help"></textarea>
                 <p class="hint" id="ca-help"></p>
-                <label class="check clear" id="clear-ca-label" hidden
-                  ><input id="clear-ca" type="checkbox" />Удалить сохранённый
-                  сертификат CA</label
-                >
+                <label class="check clear" id="clear-ca-label" hidden>
+                  <input id="clear-ca" type="checkbox" />Удалить сохранённый сертификат CA
+                </label>
               </div>
             </div>
           </details>
         </div>
         <footer class="dialog-foot">
-          <p
-            class="form-status"
-            id="editor-message"
-            role="status"
-            aria-live="polite"
-          ></p>
+          <p class="form-status" id="editor-message" role="status" aria-live="polite"></p>
           <div class="dialog-actions">
-            <button class="secondary" id="cancel" type="button">Отмена</button
-            ><button class="primary" id="save" type="submit">Сохранить</button>
+            <button class="secondary" id="delete-server-btn" type="button" hidden>Удалить</button>
+            <button class="secondary" id="cancel" type="button">Отмена</button>
+            <button class="primary" id="save" type="submit">Сохранить</button>
+          </div>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- MODAL 2: MCP TOKEN EDITOR -->
+    <dialog id="token-dialog" aria-labelledby="token-dialog-title">
+      <form id="token-form" method="post" autocomplete="off">
+        <header class="dialog-head">
+          <h2 id="token-dialog-title">Создать токен MCP</h2>
+          <button class="close" id="token-close" type="button" aria-label="Закрыть">×</button>
+        </header>
+        <div class="dialog-scroll">
+          <fieldset>
+            <legend>Профиль токена</legend>
+            <div class="grid">
+              <div>
+                <label for="tok-name">Название токена</label>
+                <input id="tok-name" required placeholder="AI-ассистент охраны" />
+              </div>
+              <div>
+                <label for="tok-expires">Срок действия (RFC3339 UTC, опционально)</label>
+                <input id="tok-expires" placeholder="2027-01-01T00:00:00Z" spellcheck="false" />
+              </div>
+              <div class="wide">
+                <label for="tok-desc">Назначение / заметка</label>
+                <input id="tok-desc" placeholder="Доступ только к камерам КПП на чтение" />
+              </div>
+              <label class="check"><input id="tok-enabled" type="checkbox" checked />Токен активен</label>
+              <label class="check"><input id="tok-readonly" type="checkbox" />Строго только чтение (без записи)</label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Доступные серверы VMS</legend>
+            <label class="check"><input id="tok-all-servers" type="checkbox" checked />Разрешить все серверы реестра (с учётом их прав)</label>
+            <div id="tok-servers-list" class="grant-grid" hidden></div>
+          </fieldset>
+          <fieldset>
+            <legend>Разрешённые действия (права MCP)</legend>
+            <label class="check"><input id="tok-all-ops" type="checkbox" />Разрешить все операции узлов</label>
+            <div id="tok-ops-picker">
+              <div class="preset-bar">
+                <button class="small-button" type="button" id="tok-ops-all">Выбрать все</button>
+                <button class="small-button" type="button" id="tok-ops-ro">Только чтение</button>
+                <button class="small-button" type="button" id="tok-ops-none">Сбросить</button>
+              </div>
+              <div id="tok-operations"></div>
+            </div>
+          </fieldset>
+        </div>
+        <footer class="dialog-foot">
+          <p class="form-status" id="tok-dialog-message" role="status" aria-live="polite"></p>
+          <div class="dialog-actions">
+            <button class="secondary" id="tok-cancel" type="button">Отмена</button>
+            <button class="primary" id="tok-save" type="submit">Сохранить</button>
+          </div>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- MODAL 3: ONE-TIME TOKEN REVEAL -->
+    <dialog id="secret-dialog" aria-labelledby="secret-dialog-title">
+      <div class="dialog-head">
+        <h2 id="secret-dialog-title">Токен MCP создан</h2>
+        <button class="close" id="secret-close" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <div class="dialog-scroll">
+        <p class="hint hint-warn">
+          Скопируйте этот секретный токен прямо сейчас — повторно он больше не отображается.
+        </p>
+        <div class="secret-box">
+          <code id="secret-raw-token"></code>
+          <button class="primary" type="button" id="secret-copy-btn">Копировать токен</button>
+        </div>
+        <p class="hint mt-1">Конфигурация Streamable HTTP MCP:</p>
+        <pre class="code-snippet" id="secret-http-snippet"></pre>
+        <p class="hint mt-08">Вызов OpenAPI REST инструмента через curl:</p>
+        <pre class="code-snippet" id="secret-curl-snippet"></pre>
+      </div>
+      <footer class="dialog-foot">
+        <span></span>
+        <button class="primary" id="secret-done" type="button">Готово</button>
+      </footer>
+    </dialog>
+
+    <!-- MODAL 4: TELEGRAM ROUTING RULE -->
+    <dialog id="tg-rule-dialog" aria-labelledby="tg-rule-title">
+      <form id="tg-rule-form" method="post" autocomplete="off">
+        <header class="dialog-head">
+          <h2 id="tg-rule-title">Правило уведомлений Telegram</h2>
+          <button class="close" id="tg-rule-close" type="button" aria-label="Закрыть">×</button>
+        </header>
+        <div class="dialog-scroll">
+          <fieldset>
+            <legend>Маршрут и фильтр</legend>
+            <div class="grid">
+              <div>
+                <label for="rule-name">Название правила</label>
+                <input id="rule-name" required placeholder="Юзеры и права -> Топик 15" />
+              </div>
+              <div>
+                <label for="rule-priority">Приоритет (меньше — выше)</label>
+                <input id="rule-priority" type="number" value="100" />
+              </div>
+              <div>
+                <label for="rule-kind">Условие срабатывания</label>
+                <select id="rule-kind">
+                  <option value="all">Все действия MCP</option>
+                  <option value="writes">Только действия записи (изменения)</option>
+                  <option value="reads">Только чтение</option>
+                  <option value="denied">Только отказы доступа</option>
+                  <option value="error">Только ошибки</option>
+                  <option value="category">По категориям действий</option>
+                  <option value="operation">Конкретные действия MCP</option>
+                </select>
+              </div>
+              <label class="check"><input id="rule-enabled" type="checkbox" checked />Правило включено</label>
+              <div>
+                <label for="rule-chat">Группа / chat_id (пусто = по умолчанию)</label>
+                <input id="rule-chat" placeholder="-1001234567890" spellcheck="false" />
+              </div>
+              <div>
+                <label for="rule-thread">Топик thread_id</label>
+                <input id="rule-thread" type="number" min="0" placeholder="пусто=по умолч., 0=корень чата" />
+              </div>
+            </div>
+            <div class="inline-checks mt-06">
+              <label class="check"><input id="rule-ok" type="checkbox" checked />Успех</label>
+              <label class="check"><input id="rule-denied" type="checkbox" checked />Отказы</label>
+              <label class="check"><input id="rule-err" type="checkbox" checked />Ошибки</label>
+            </div>
+          </fieldset>
+
+          <fieldset id="rule-categories-box" hidden>
+            <legend>Категории действий</legend>
+            <div id="rule-categories" class="grant-grid"></div>
+          </fieldset>
+
+          <fieldset id="rule-operations-box" hidden>
+            <legend>Конкретные операции MCP</legend>
+            <div id="rule-operations"></div>
+          </fieldset>
+
+          <details class="form-section">
+            <summary>Доп. фильтр по серверам и токенам MCP (опционально)</summary>
+            <div class="section-body">
+              <p class="hint">Если ничего не отмечено — применяется ко всем серверам и всем токенам.</p>
+              <label class="block-label mt-06">Серверы</label>
+              <div id="rule-servers" class="grant-grid"></div>
+              <label class="block-label mt-06">Токены MCP</label>
+              <div id="rule-tokens" class="grant-grid"></div>
+            </div>
+          </details>
+        </div>
+        <footer class="dialog-foot">
+          <p class="form-status" id="rule-dialog-message" role="status" aria-live="polite"></p>
+          <div class="dialog-actions">
+            <button class="secondary" id="tg-rule-cancel" type="button">Отмена</button>
+            <button class="primary" id="tg-rule-save" type="submit">Сохранить</button>
+          </div>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- MODAL 5: ADMIN USER EDITOR -->
+    <dialog id="admin-user-dialog" aria-labelledby="admin-user-title">
+      <form id="admin-user-form" method="post" autocomplete="off">
+        <header class="dialog-head">
+          <h2 id="admin-user-title">Добавить администратора</h2>
+          <button class="close" id="admin-user-close" type="button" aria-label="Закрыть">×</button>
+        </header>
+        <div class="dialog-scroll">
+          <div class="grid">
+            <div>
+              <label for="au-username">Логин</label>
+              <input id="au-username" required placeholder="sec_admin" autocapitalize="none" spellcheck="false" />
+            </div>
+            <div>
+              <label for="au-display">Отображаемое имя</label>
+              <input id="au-display" placeholder="Иван Петров" />
+            </div>
+            <div>
+              <label for="au-role">Роль в панели</label>
+              <select id="au-role">
+                <option value="superadmin">superadmin — полный доступ + админы</option>
+                <option value="admin" selected>admin — серверы, токены, Telegram</option>
+                <option value="viewer">viewer — только чтение</option>
+              </select>
+            </div>
+            <label class="check"><input id="au-enabled" type="checkbox" checked />Учётная запись активна</label>
+            <div class="wide">
+              <label for="au-password">Пароль (мин. 8 символов)</label>
+              <input id="au-password" type="password" autocomplete="new-password" />
+              <p class="hint" id="au-password-help"></p>
+            </div>
+          </div>
+        </div>
+        <footer class="dialog-foot">
+          <p class="form-status" id="au-message" role="status" aria-live="polite"></p>
+          <div class="dialog-actions">
+            <button class="secondary" id="admin-user-cancel" type="button">Отмена</button>
+            <button class="primary" id="admin-user-save" type="submit">Сохранить</button>
           </div>
         </footer>
       </form>

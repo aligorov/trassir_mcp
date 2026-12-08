@@ -1,4 +1,6 @@
 FROM rust:1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
+RUN apk add --no-cache musl-dev openssl-dev openssl-libs-static pkgconf
+ENV OPENSSL_STATIC=1
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/

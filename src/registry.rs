@@ -1,6 +1,7 @@
 use crate::analytics::AnalyticsProfile;
 use crate::config::{ConfigDb, RegistrySnapshot, ServerConfig};
-use crate::policy::Policy;
+use crate::policy::{McpTokenPolicy, Policy};
+use crate::telegram::TelegramConfig;
 use crate::trassir::TrassirManager;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -49,6 +50,7 @@ pub struct Snapshot {
     pub manager: TrassirManager,
     pub policy: Policy,
     pub analytics: HashMap<String, AnalyticsProfile>,
+    pub tokens: HashMap<[u8; 32], McpTokenPolicy>,
 }
 
 impl Registry {
@@ -81,6 +83,10 @@ impl Registry {
             .context("PostgreSQL registry refresh timed out")?
     }
 
+    pub async fn load_telegram(&self) -> Result<TelegramConfig> {
+        self.database.load_telegram().await
+    }
+
     async fn refresh(&self) -> Result<Snapshot> {
         let mut cached = self.cached.lock().await;
         let snapshot = self.database.load().await?;
@@ -103,6 +109,7 @@ impl Registry {
             manager: cached.manager.clone(),
             policy: snapshot.policy,
             analytics: snapshot.analytics,
+            tokens: snapshot.tokens,
         })
     }
 }

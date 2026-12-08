@@ -161,16 +161,14 @@ impl Readers {
             if first {
                 reader.sid = Some(node.login(Identity::Sdk).await?);
             }
-            let url = node.base.join(stream.path())?;
+            let mut url = node.base.join(stream.path())?;
             let sid = reader
                 .sid
                 .as_deref()
                 .ok_or_else(|| anyhow!("missing TRASSIR event session"))?;
-            let request = node.client.get(url).query(&[("sid", sid)]);
+            url.query_pairs_mut().append_pair("sid", sid);
             reader.dirty = true;
-            let reply = wire::Response::get(request, wire::JSON_LIMIT)
-                .await?
-                .json()?;
+            let reply = node.get(url, None, wire::JSON_LIMIT).await?.json()?;
             let rows = stream.decode(reply, first)?;
             reader.append(rows)?;
             reader.dirty = false;

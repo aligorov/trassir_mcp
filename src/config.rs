@@ -1,10 +1,11 @@
 use crate::{
     analytics::AnalyticsProfile,
-    policy::{Operation, Policy},
+    policy::{McpTokenPolicy, Operation, Policy},
+    telegram::{TelegramConfig, TelegramRule, TelegramSettings},
 };
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::Url;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio_postgres::{Client, Config, IsolationLevel, NoTls, Row};
@@ -80,6 +81,7 @@ pub struct RegistrySnapshot {
     pub log_level: Level,
     pub policy: Policy,
     pub analytics: HashMap<String, AnalyticsProfile>,
+    pub tokens: HashMap<[u8; 32], McpTokenPolicy>,
 }
 
 #[derive(Clone)]
@@ -216,12 +218,148 @@ impl ConfigDb {
                 );
             }
         }
+        let mut tokens = HashMap::new();
+        let has_tokens: bool = transaction
+            .query_one(
+                "SELECT pg_catalog.to_regclass('mcp_registry.active_mcp_tokens') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        if has_tokens {
+            for row in transaction
+                .query(
+                    "SELECT id, name, token_prefix, token_digest, read_only, all_servers,
+                            allowed_servers, all_operations, allowed_operations
+                     FROM mcp_registry.active_mcp_tokens",
+                    &[],
+                )
+                .await?
+            {
+                let raw_digest: Vec<u8> = row.try_get("token_digest")?;
+                let Ok(token_digest) = <[u8; 32]>::try_from(raw_digest.as_slice()) else {
+                    continue;
+                };
+                let allowed_servers: HashSet<String> = row
+                    .try_get::<_, Vec<String>>("allowed_servers")?
+                    .into_iter()
+                    .collect();
+                let allowed_operations: HashSet<Operation> = row
+                    .try_get::<_, Vec<String>>("allowed_operations")?
+                    .into_iter()
+                    .filter_map(|op| Operation::from_grant(&op))
+                    .collect();
+                tokens.insert(
+                    token_digest,
+                    McpTokenPolicy {
+                        id: row.try_get("id")?,
+                        name: row.try_get("name")?,
+                        token_prefix: row.try_get("token_prefix")?,
+                        token_digest,
+                        read_only: row.try_get("read_only")?,
+                        all_servers: row.try_get("all_servers")?,
+                        allowed_servers,
+                        all_operations: row.try_get("all_operations")?,
+                        allowed_operations,
+                    },
+                );
+            }
+        }
+
         transaction.commit().await?;
         Ok(RegistrySnapshot {
             servers,
             log_level,
             policy,
             analytics,
+            tokens,
         })
     }
+
+    pub async fn load_telegram(&self) -> Result<TelegramConfig> {
+        tokio::time::timeout(LOAD_TIMEOUT, async {
+            let mut client = self.connect(REGISTRY_DB).await?;
+            let tx = client
+                .build_transaction()
+                .read_only(true)
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .start()
+                .await?;
+            let cfg = read_telegram_tx(&tx).await?;
+            tx.commit().await?;
+            Ok(cfg)
+        })
+        .await
+        .context("PostgreSQL Telegram config read timed out")?
+    }
+}
+
+async fn read_telegram_tx(transaction: &tokio_postgres::Transaction<'_>) -> Result<TelegramConfig> {
+    let has_tg: bool = transaction
+        .query_one(
+            "SELECT pg_catalog.to_regclass('mcp_registry.telegram_settings') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    if !has_tg {
+        return Ok(TelegramConfig::default());
+    }
+    let settings = if let Some(row) = transaction
+        .query_opt(
+            "SELECT enabled, bot_token, bot_token_hint, default_chat_id, default_thread_id,
+                    notify_on_success, notify_on_denied, notify_on_error,
+                    notify_vms_events, vms_event_types, vms_poll_interval_secs, vms_thread_id
+             FROM mcp_registry.telegram_settings WHERE singleton",
+            &[],
+        )
+        .await?
+    {
+        TelegramSettings {
+            enabled: row.try_get("enabled")?,
+            bot_token: row.try_get("bot_token")?,
+            bot_token_hint: row.try_get("bot_token_hint")?,
+            default_chat_id: row.try_get("default_chat_id")?,
+            default_thread_id: row.try_get("default_thread_id")?,
+            notify_on_success: row.try_get("notify_on_success")?,
+            notify_on_denied: row.try_get("notify_on_denied")?,
+            notify_on_error: row.try_get("notify_on_error")?,
+            notify_vms_events: row.try_get("notify_vms_events")?,
+            vms_event_types: row.try_get("vms_event_types")?,
+            vms_poll_interval_secs: row.try_get("vms_poll_interval_secs")?,
+            vms_thread_id: row.try_get("vms_thread_id")?,
+        }
+    } else {
+        TelegramSettings::default()
+    };
+
+    let mut rules = Vec::new();
+    for row in transaction
+        .query(
+            "SELECT id, name, enabled, match_kind, categories, operations, match_servers,
+                    match_tokens, include_success, include_denied, include_errors,
+                    chat_id, thread_id, priority
+             FROM mcp_registry.runtime_telegram_rules",
+            &[],
+        )
+        .await?
+    {
+        rules.push(TelegramRule {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            enabled: row.try_get("enabled")?,
+            match_kind: row.try_get("match_kind")?,
+            categories: row.try_get("categories")?,
+            operations: row.try_get("operations")?,
+            match_servers: row.try_get("match_servers")?,
+            match_tokens: row.try_get("match_tokens")?,
+            include_success: row.try_get("include_success")?,
+            include_denied: row.try_get("include_denied")?,
+            include_errors: row.try_get("include_errors")?,
+            chat_id: row.try_get("chat_id")?,
+            thread_id: row.try_get("thread_id")?,
+            priority: row.try_get("priority")?,
+        });
+    }
+    Ok(TelegramConfig { settings, rules })
 }

@@ -113,6 +113,33 @@ class Fixture(BaseHTTPRequestHandler):
             payload = {"directory":"users/z-viewer/", "name":"name", "type":"string", "value":"Viewer"}
         elif request.path == "/settings/users/z-viewer/group" and params == {"sid": [FIXTURE_SID]}:
             payload = {"directory":"users/z-viewer/", "name":"group", "type":"string", "value":"AGroup"}
+        elif request.path == "/settings/" and params == {"sid": [FIXTURE_SID]}:
+            payload = {"name": "settings", "type": "SettingsRoot",
+                       "subdirs": ["webserver", "channels", "ip_cameras", "scripts", "health"], "values": []}
+        elif request.path == "/settings/webserver/" and params == {"sid": [FIXTURE_SID]}:
+            payload = {"name": "webserver", "type": "WebServer",
+                       "subdirs": [], "values": ["http_port", "enable_https", "api_secret"]}
+        elif request.path == "/settings/webserver/http_port" and params == {"sid": [FIXTURE_SID]}:
+            payload = {"directory": "webserver/", "name": "http_port", "type": "integer",
+                       "value": str(self.server.webserver_port)}
+        elif request.path == "/settings/webserver/enable_https" and params == {"sid": [FIXTURE_SID]}:
+            payload = {"directory": "webserver/", "name": "enable_https", "type": "integer", "value": "1"}
+        elif request.path.startswith("/settings/webserver/http_port=") and params == {"sid": [FIXTURE_SID]}:
+            new_val = request.path.split("=", 1)[1]
+            self.server.webserver_port = int(new_val)
+            payload = {"success": 1}
+        elif request.path == "/settings/ip_cameras/" and params == {"sid": [FIXTURE_SID]}:
+            payload = {"name": "ip_cameras", "type": "IpCameras", "subdirs": ["ip_camera_add"], "values": ["more_channels_licensed"]}
+        elif request.path == "/settings/ip_cameras/more_channels_licensed" and params == {"sid": [FIXTURE_SID]}:
+            payload = {"directory": "ip_cameras/", "name": "more_channels_licensed", "type": "integer", "value": "16"}
+        elif request.path == "/settings/scripts/" and params == {"sid": [FIXTURE_SID]}:
+            payload = {"name": "scripts", "type": "Scripts", "subdirs": [], "values": []}
+        elif request.path in ("/settings/channels/cam01/", "/settings/channels/cam02/") and params == {"sid": [FIXTURE_SID]}:
+            payload = {"name": request.path.strip("/").split("/")[-1], "type": "Channel", "subdirs": [], "values": []}
+        elif request.path == "/settings/health/" and params == {"sid": [FIXTURE_SID]}:
+            payload = {"name": "health", "type": "Health", "subdirs": [], "values": ["db_connected", "license_id"]}
+        elif request.path == "/settings/health/license_id" and params == {"sid": [FIXTURE_SID]}:
+            payload = {"directory": "health/", "name": "license_id", "type": "string", "value": "FIXTUREKEY1"}
         elif request.path == "/screenshot" and params in (
             {"sid": [FIXTURE_SID], "channel": ["cam01"]},
             {"sid": [FIXTURE_SID], "channel": ["cam02"]},
@@ -157,6 +184,7 @@ def https_fixture(tmp):
         server.paths = []
         server.health_failure = None
         server.sdk_logins = 0
+        server.webserver_port = 8080
         server.stream_reads = {}
         server.failing_stream_once = None
         worker = Thread(target=server.serve_forever, daemon=True)
@@ -693,6 +721,302 @@ def check(binary, pg_bin):
                   "fail closed without registry; temporary PostgreSQL cluster stopped.")
 
 
+def check_rbac_http_admin_telegram_openapi(binary, pg_bin):
+    with TemporaryDirectory(prefix="tr-rbac-", dir="/tmp") as temporary:
+        tmp = Path(temporary)
+        with postgres(pg_bin, tmp, admin_role=True) as (socket_dir, sql, _), https_fixture(tmp) as (fixture, cert):
+            for mig in (
+                "002_profiles_policy.sql",
+                "004_analytics_profiles.sql",
+                "005_admin.sql",
+                "006_user_management.sql",
+                "007_group_management.sql",
+                "008_full_capabilities.sql",
+                "009_user_audit.sql",
+                "010_tokens_admin_telegram.sql",
+                "011_config_backup_and_vms_tools.sql",
+            ):
+                sql((ROOT / "migrations" / mig).read_text())
+
+            with sockets.socket() as s1, sockets.socket() as s2:
+                s1.bind(("127.0.0.1", 0))
+                s2.bind(("127.0.0.1", 0))
+                admin_port = s1.getsockname()[1]
+                mcp_port = s2.getsockname()[1]
+
+            admin_origin = f"http://127.0.0.1:{admin_port}"
+            db_args = ["--socket-dir", str(socket_dir), "--port", PORT]
+
+            run([
+                binary, "admin", "user", *db_args,
+                "--username", "alice", "--password", "StrongPassword123!",
+                "--display-name", "Алиса Админ", "--role", "superadmin",
+            ], env={})
+
+            def http_req(port, method, path, payload=None, *, token=None, extra=None):
+                headers = {} if extra is None else dict(extra)
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                if payload is not None:
+                    headers["Content-Type"] = "application/json"
+                conn = HTTPConnection("127.0.0.1", port, timeout=15)
+                try:
+                    conn.request(method, path, json.dumps(payload) if payload is not None else None, headers)
+                    resp = conn.getresponse()
+                    return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+                finally:
+                    conn.close()
+
+            admin_proc = subprocess.Popen(
+                [binary, "admin", "serve", *db_args, "--listen", f"127.0.0.1:{admin_port}", "--origin", admin_origin],
+                cwd=tmp, env={}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            )
+            mcp_proc = subprocess.Popen(
+                [binary, "serve", *db_args, "--listen", f"127.0.0.1:{mcp_port}"],
+                cwd=tmp, env={}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                for name, p, proc in (("admin", admin_port, admin_proc), ("mcp", mcp_port, mcp_proc)):
+                    for _ in range(50):
+                        if proc.poll() is not None:
+                            raise AssertionError(f"{name} exited early ({proc.returncode}): {proc.stderr.read()}")
+                        try:
+                            http_req(p, "GET", "/" if p == admin_port else "/healthz")
+                            break
+                        except ConnectionRefusedError:
+                            time.sleep(0.1)
+                    else:
+                        raise AssertionError(f"service {name} on port {p} did not start")
+
+                # Login as superadmin alice
+                st, _, body = http_req(admin_port, "POST", "/api/auth/login", {"username": "alice", "password": "StrongPassword123!"})
+                assert st == 200, (st, body)
+                adm_tok = json.loads(body)["token"]
+                assert adm_tok.startswith("adm_")
+
+                # Create viewer bob and verify RBAC read-only restriction in Admin API
+                st, _, _ = http_req(admin_port, "POST", "/api/admin-users", {
+                    "username": "bob", "display_name": "Боб", "role": "viewer", "password": "ViewerPassword123!"
+                }, token=adm_tok)
+                assert st == 201
+                st, _, body = http_req(admin_port, "POST", "/api/auth/login", {"username": "bob", "password": "ViewerPassword123!"})
+                assert st == 200
+                viewer_tok = json.loads(body)["token"]
+                st, _, _ = http_req(admin_port, "POST", "/api/tokens", {
+                    "name": "denied", "all_servers": True, "all_operations": True
+                }, token=viewer_tok)
+                assert st == 403
+
+                # Add 2 servers via superadmin alice
+                for sid in ("demo1", "demo2"):
+                    st, _, _ = http_req(admin_port, "POST", "/api/servers", {
+                        "id": sid, "name": f"Node {sid}", "url": f"https://127.0.0.1:{fixture.server_port}",
+                        "username": "viewer", "password": FIXTURE_PASSWORD, "sdk_password": SDK_PASSWORD,
+                        "ca_pem": cert, "enabled": True, "read_only": False, "screenshot_profile": "dssl_query",
+                        "operations": ["list_servers", "check_server_health", "get_objects"],
+                    }, token=adm_tok)
+                    assert st == 201
+
+                # Create scoped MCP token: only demo1 + list_servers + check_server_health
+                st, _, body = http_req(admin_port, "POST", "/api/tokens", {
+                    "name": "Оператор КПП", "description": "Только health demo1", "read_only": True,
+                    "all_servers": False, "allowed_servers": ["demo1"],
+                    "all_operations": False, "allowed_operations": ["list_servers", "check_server_health"],
+                }, token=adm_tok)
+                assert st == 201, (st, body)
+                tok_res = json.loads(body)
+                mcp_tok = tok_res["token"]
+                assert mcp_tok.startswith("tmcp_")
+
+                # Configure Telegram & rule -> topic 77
+                st, _, _ = http_req(admin_port, "PUT", "/api/telegram", {
+                    "enabled": False, "bot_token": "12345:TESTTOKEN", "default_chat_id": "-100123",
+                    "default_thread_id": 10, "notify_on_success": True, "notify_on_denied": True,
+                    "notify_on_error": True, "notify_vms_events": False,
+                }, token=adm_tok)
+                assert st == 200
+                st, _, body = http_req(admin_port, "POST", "/api/telegram/rules", {
+                    "name": "Пользователи -> топик 77", "match_kind": "category",
+                    "categories": ["users"], "thread_id": 77,
+                }, token=adm_tok)
+                assert st == 201
+                rule_id = json.loads(body)["id"]
+
+                # Check Russian OpenAPI on both Admin & MCP HTTP servers
+                st, _, body = http_req(admin_port, "GET", "/api/openapi.json", token=adm_tok)
+                assert st == 200
+                admin_oa = json.loads(body)
+                assert admin_oa["openapi"] == "3.1.0" and "/api/tokens" in admin_oa["paths"]
+
+                st, _, body = http_req(mcp_port, "GET", "/openapi.json", token=mcp_tok)
+                assert st == 200
+                mcp_oa = json.loads(body)
+                assert "/tools/server_health" in mcp_oa["paths"]
+                assert "/tools/get_objects" not in mcp_oa["paths"]
+
+                # Check HTTP /mcp auth + Streamable HTTP initialize + tools/list + tools/call
+                st, _, _ = http_req(mcp_port, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+                assert st == 401
+                mcp_headers = {"Accept": "application/json, text/event-stream"}
+                st, hdrs, body = http_req(mcp_port, "POST", "/mcp", {
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "py-test", "version": "1"}},
+                }, token=mcp_tok, extra=mcp_headers)
+                assert st == 200, (st, body)
+                sid_hdr = hdrs.get("mcp-session-id")
+                if sid_hdr:
+                    mcp_headers["Mcp-Session-Id"] = sid_hdr
+                http_req(mcp_port, "POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, token=mcp_tok, extra=mcp_headers)
+
+                st, _, body = http_req(mcp_port, "POST", "/mcp", {
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}
+                }, token=mcp_tok, extra=mcp_headers)
+                assert st == 200, (st, body)
+                text_body = body.decode()
+                if "data:" in text_body:
+                    json_lines = [line[5:].strip() for line in text_body.splitlines() if line.startswith("data:") and line[5:].strip()]
+                    msg_list = json.loads(json_lines[-1])
+                else:
+                    msg_list = json.loads(text_body)
+                http_tools = {t["name"] for t in msg_list["result"]["tools"]}
+                assert {"list_servers", "server_list", "server_health", "check_server_health", "fleet_health_summary"} <= http_tools
+                assert "get_objects" not in http_tools
+
+                # Check OpenAPI REST endpoints /tools/*
+                st, _, body = http_req(mcp_port, "POST", "/tools/server_health", {"server_id": "demo1"}, token=mcp_tok)
+                assert st == 200, (st, body)
+                assert json.loads(body)["data"] == HEALTH
+                st, _, _ = http_req(mcp_port, "POST", "/tools/server_health", {"server_id": "demo2"}, token=mcp_tok)
+                assert st == 403
+                st, _, _ = http_req(mcp_port, "POST", "/tools/get_objects", {"server_id": "demo1"}, token=mcp_tok)
+                assert st == 403
+
+                # Verify stdio --token respects exact same token permissions
+                stdio_proc = subprocess.Popen(
+                    [binary, *db_args, "--token", mcp_tok],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={},
+                )
+                try:
+                    sc = Stdio(stdio_proc)
+                    sc.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "stdio-tok", "version": "1"}})
+                    sc.send("notifications/initialized", {}, notify=True)
+                    stdio_tools = {t["name"] for t in sc.send("tools/list", {})["tools"]}
+                    assert "check_server_health" in stdio_tools and "get_objects" not in stdio_tools
+                    sr = sc.send("tools/call", {"name": "server_health", "arguments": {"server_id": "demo1"}})
+                    assert not sr.get("isError") and json.loads(sr["content"][0]["text"]) == HEALTH
+                    stdio_proc.stdin.close()
+                    assert stdio_proc.wait(timeout=5) == 0
+                finally:
+                    if stdio_proc.poll() is None:
+                        stdio_proc.kill()
+
+                # Verify config backup & import API (RBAC, export with/without secrets, dry_run, merge, replace, CLI)
+                assert http_req(admin_port, "GET", "/api/config/export", token=viewer_tok)[0] == 403
+                st, _, body = http_req(admin_port, "GET", "/api/config/export?include_secrets=false", token=adm_tok)
+                assert st == 200, (st, body)
+                redacted_bundle = json.loads(body)
+                assert redacted_bundle["format"] == "trassir_mcp.config.v1" and not redacted_bundle["includes_secrets"]
+                assert all(s.get("password") is None for s in redacted_bundle["servers"])
+                assert redacted_bundle["telegram"]["settings"].get("bot_token") is None
+
+                st, _, body = http_req(admin_port, "GET", "/api/config/export?include_secrets=true", token=adm_tok)
+                assert st == 200, (st, body)
+                full_bundle = json.loads(body)
+                assert full_bundle["includes_secrets"] and len(full_bundle["servers"]) == 2
+                assert full_bundle["servers"][0]["password"] == FIXTURE_PASSWORD
+                assert full_bundle["telegram"]["settings"]["bot_token"] == "12345:TESTTOKEN"
+
+                # Replace import dry_run then real replace import -> verify mcp_tok still authenticates!
+                st, _, body = http_req(admin_port, "POST", "/api/config/import", {
+                    "mode": "replace", "dry_run": True, "recreate_missing_tokens": False, "bundle": full_bundle
+                }, token=adm_tok)
+                assert st == 200 and json.loads(body)["dry_run"] is True, (st, body)
+
+                st, _, body = http_req(admin_port, "POST", "/api/config/import", {
+                    "mode": "replace", "dry_run": False, "recreate_missing_tokens": False, "bundle": full_bundle
+                }, token=adm_tok)
+                assert st == 200, (st, body)
+                imp_res = json.loads(body)
+                assert imp_res["servers_created"] == 2 and imp_res["tokens_created"] == 1 and imp_res["telegram_rules_created"] == 1
+                assert http_req(mcp_port, "POST", "/tools/server_health", {"server_id": "demo1"}, token=mcp_tok)[0] == 200
+
+                # Test recreate_missing_tokens on redacted bundle -> issues new working tmcp_ token
+                redacted_for_recreate = json.loads(json.dumps(full_bundle))
+                redacted_for_recreate["mcp_tokens"][0]["name"] = "Перевыпущенный токен"
+                redacted_for_recreate["mcp_tokens"][0]["id"] = None
+                redacted_for_recreate["mcp_tokens"][0].pop("token_digest_hex", None)
+                st, _, body = http_req(admin_port, "POST", "/api/config/import", {
+                    "mode": "merge", "dry_run": False, "recreate_missing_tokens": True, "bundle": redacted_for_recreate
+                }, token=adm_tok)
+                assert st == 200, (st, body)
+                recreated_res = json.loads(body)
+                assert len(recreated_res["created_tokens"]) == 1
+                recreated_tok = recreated_res["created_tokens"][0]["token"]
+                assert recreated_tok.startswith("tmcp_")
+                assert http_req(mcp_port, "POST", "/tools/server_health", {"server_id": "demo1"}, token=recreated_tok)[0] == 200
+
+                # Verify CLI admin export & admin import roundtrip
+                backup_path = tmp / "cli_backup.json"
+                run([binary, "admin", "export", *db_args, "--include-secrets", "--out", str(backup_path)], env={})
+                assert json.loads(backup_path.read_text())["format"] == "trassir_mcp.config.v1"
+                cli_imp = run([binary, "admin", "import", *db_args, "--mode", "merge", "--dry-run", "--in", str(backup_path)], env={})
+                assert json.loads(cli_imp.stdout)["dry_run"] is True
+
+                # Verify settings_export & settings_import (VMS backup/restore) via HTTP REST /tools/*
+                st, _, _ = http_req(admin_port, "PATCH", "/api/servers/demo1", {
+                    "id": "demo1", "name": "Node demo1", "url": f"https://127.0.0.1:{fixture.server_port}",
+                    "username": "viewer", "enabled": True, "read_only": False, "screenshot_profile": "dssl_query",
+                    "operations": ["list_servers", "check_server_health", "settings_read", "settings_export", "settings_import"],
+                }, token=adm_tok)
+                assert st == 200
+                st, _, body = http_req(admin_port, "POST", "/api/tokens", {
+                    "name": "Админ конфигурации", "read_only": False, "all_servers": False,
+                    "allowed_servers": ["demo1"], "all_operations": False,
+                    "allowed_operations": ["list_servers", "settings_read", "settings_export", "settings_import"],
+                }, token=adm_tok)
+                assert st == 201
+                cfg_tok = json.loads(body)["token"]
+                st, _, body = http_req(mcp_port, "POST", "/tools/settings_export", {
+                    "server_id": "demo1", "sections": ["webserver"],
+                    "include_channels": False, "include_ip_devices": False, "include_scripts": False,
+                }, token=cfg_tok)
+                assert st == 200, (st, body)
+                vms_snap = json.loads(body)["data"]
+                assert vms_snap["format"] == "trassir_vms.config.v1"
+                assert vms_snap["settings"]["webserver"]["http_port"] == "8080"
+                assert "api_secret" in vms_snap["redacted_keys_by_section"]["webserver"]
+                assert vms_snap["license_summary"]["license_id"] == "FIXTUREKEY1"
+
+                # Modify port in snapshot + include blocked license section, test dry_run then real import
+                vms_snap["settings"]["webserver"]["http_port"] = 8088
+                vms_snap["settings"]["license"] = {"blind_mode": 1}
+                st, _, body = http_req(mcp_port, "POST", "/tools/settings_import", {
+                    "server_id": "demo1", "config": vms_snap, "dry_run": True
+                }, token=cfg_tok)
+                assert st == 200, (st, body)
+                dry_vms = json.loads(body)["data"]
+                assert dry_vms["dry_run"] is True and dry_vms["updated_count"] == 1 and fixture.webserver_port == 8080
+
+                st, _, body = http_req(mcp_port, "POST", "/tools/settings_import", {
+                    "server_id": "demo1", "config": vms_snap, "dry_run": False
+                }, token=cfg_tok)
+                assert st == 200, (st, body)
+                real_vms = json.loads(body)["data"]
+                assert real_vms["updated_count"] == 1 and fixture.webserver_port == 8088
+                assert any(s.get("path") == "license" for s in real_vms["skipped"])
+
+                # Audit log & logout revocation check
+                st, _, body = http_req(admin_port, "GET", "/api/audit", token=adm_tok)
+                assert st == 200 and len(json.loads(body)["events"]) >= 4
+                assert http_req(admin_port, "POST", "/api/auth/logout", {}, token=adm_tok)[0] == 200
+                assert http_req(admin_port, "GET", "/api/servers", token=adm_tok)[0] == 401
+            finally:
+                for p in (admin_proc, mcp_proc):
+                    p.terminate()
+                    p.wait(timeout=5)
+    print("OK: admin users, RBAC MCP tokens, HTTP /mcp + stdio --token, Telegram rules, and Russian OpenAPI 3.1.0.", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/trassir_mcp")
@@ -707,3 +1031,4 @@ if __name__ == "__main__":
     check_migrations(opts.pg_bin.resolve())
     check_admin(opts.binary.resolve(), opts.pg_bin.resolve())
     check(opts.binary.resolve(), opts.pg_bin.resolve())
+    check_rbac_http_admin_telegram_openapi(opts.binary.resolve(), opts.pg_bin.resolve())

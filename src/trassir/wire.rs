@@ -1,4 +1,6 @@
 use anyhow::{anyhow, bail, ensure, Result};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
 use reqwest::{header, RequestBuilder};
 use serde_json::Value;
 use std::fmt;
@@ -6,6 +8,7 @@ use std::fmt;
 pub(super) const LOGIN_LIMIT: usize = 32 * 1024;
 pub(super) const JSON_LIMIT: usize = 4 * 1024 * 1024;
 pub(super) const JPEG_LIMIT: usize = 8 * 1024 * 1024;
+pub(super) const EXPORT_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) struct ExpiredSession;
@@ -47,46 +50,115 @@ fn check_envelope(value: &Value) -> Result<()> {
     Ok(())
 }
 
+pub(super) enum RequestError {
+    Connect,
+    Other(anyhow::Error),
+}
+
 pub(super) enum Response {
     Json(Value),
     Jpeg(Vec<u8>),
+    Binary(Vec<u8>),
 }
 
 impl Response {
-    pub(super) async fn get(request: RequestBuilder, limit: usize) -> Result<Self> {
+    pub(super) async fn from_reqwest(
+        request: RequestBuilder,
+        limit: usize,
+        raw_binary: bool,
+    ) -> std::result::Result<Self, RequestError> {
         // A reqwest error can include a credential-bearing URL. Do not attach it as a source.
         let mut res = request.send().await.map_err(|e| {
             if e.is_timeout() {
-                anyhow!("TRASSIR HTTPS request timed out")
+                RequestError::Other(anyhow!("TRASSIR HTTPS request timed out"))
+            } else if e.is_connect() {
+                RequestError::Connect
             } else {
-                anyhow!("TRASSIR HTTPS request failed")
+                RequestError::Other(anyhow!("TRASSIR HTTPS request failed"))
             }
         })?;
-        let status = res.status();
-        if !status.is_success() {
-            bail!("TRASSIR returned HTTP {}", status.as_u16());
-        }
-        ensure!(
-            res.content_length().is_none_or(|n| n <= limit as u64),
-            "TRASSIR response exceeds size limit"
-        );
-        let is_jpeg = res
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|x| x.to_str().ok())
-            .and_then(|x| x.split(';').next())
-            .is_some_and(|x| x.trim().eq_ignore_ascii_case("image/jpeg"));
+        let is_jpeg = Self::validate_head(
+            res.status().as_u16(),
+            res.content_length(),
+            res.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|x| x.to_str().ok()),
+            limit,
+        )
+        .map_err(RequestError::Other)?;
         let mut bytes = Vec::new();
         while let Some(chunk) = res
             .chunk()
             .await
-            .map_err(|_| anyhow!("could not read TRASSIR response"))?
+            .map_err(|_| RequestError::Other(anyhow!("could not read TRASSIR response")))?
         {
-            ensure!(
-                chunk.len() <= limit - bytes.len(),
-                "TRASSIR response exceeds size limit"
-            );
+            if chunk.len() > limit - bytes.len() {
+                return Err(RequestError::Other(anyhow!(
+                    "TRASSIR response exceeds size limit"
+                )));
+            }
             bytes.extend_from_slice(&chunk);
+        }
+        Self::decode(is_jpeg, raw_binary, bytes).map_err(RequestError::Other)
+    }
+
+    pub(super) async fn from_hyper(
+        res: hyper::Response<Incoming>,
+        limit: usize,
+        raw_binary: bool,
+    ) -> Result<Self> {
+        let content_length = res
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let content_type = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|x| x.to_str().ok());
+        let is_jpeg =
+            Self::validate_head(res.status().as_u16(), content_length, content_type, limit)?;
+        let mut body = res.into_body();
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| anyhow!("could not read TRASSIR response"))?;
+            if let Ok(chunk) = frame.into_data() {
+                ensure!(
+                    chunk.len() <= limit - bytes.len(),
+                    "TRASSIR response exceeds size limit"
+                );
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        Self::decode(is_jpeg, raw_binary, bytes)
+    }
+
+    fn validate_head(
+        status: u16,
+        content_length: Option<u64>,
+        content_type: Option<&str>,
+        limit: usize,
+    ) -> Result<bool> {
+        if !(200..300).contains(&status) {
+            bail!("TRASSIR returned HTTP {status}");
+        }
+        ensure!(
+            content_length.is_none_or(|n| n <= limit as u64),
+            "TRASSIR response exceeds size limit"
+        );
+        Ok(content_type
+            .and_then(|x| x.split(';').next())
+            .is_some_and(|x| x.trim().eq_ignore_ascii_case("image/jpeg")))
+    }
+
+    fn decode(is_jpeg: bool, raw_binary: bool, bytes: Vec<u8>) -> Result<Self> {
+        if raw_binary {
+            if bytes.starts_with(b"{") {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    check_envelope(&value)?;
+                }
+            }
+            return Ok(Self::Binary(bytes));
         }
         if is_jpeg && bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9]) {
             return Ok(Self::Jpeg(bytes));
@@ -108,6 +180,13 @@ impl Response {
         match self {
             Self::Jpeg(bytes) => Ok(bytes),
             _ => bail!("expected a TRASSIR JPEG frame"),
+        }
+    }
+
+    pub(super) fn binary(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Binary(bytes) => Ok(bytes),
+            _ => bail!("expected a TRASSIR binary export"),
         }
     }
 }

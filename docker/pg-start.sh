@@ -46,7 +46,7 @@ sql() {
 }
 sql -d postgres -f /opt/trassir/bootstrap.sql
 
-for filename in 001_registry.sql 002_profiles_policy.sql 004_analytics_profiles.sql 005_admin.sql; do
+for filename in 001_registry.sql 002_profiles_policy.sql 004_analytics_profiles.sql 005_admin.sql 006_user_management.sql 007_group_management.sql 008_full_capabilities.sql 009_user_audit.sql 010_tokens_admin_telegram.sql 011_config_backup_and_vms_tools.sql; do
     migration=/opt/trassir/migrations/$filename
     digest=$(sha256sum "$migration")
     digest=${digest%% *}

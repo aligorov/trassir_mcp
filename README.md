@@ -2,6 +2,30 @@
 
 MCP-сервер по stdio для чтения нескольких серверов TRASSIR VMS. Управляющая база PostgreSQL хранит узлы, права, учётные данные VMS, доверенные сертификаты, профиль скриншота и уровень логирования. Для запуска нужен Unix-сокет с peer-аутентификацией. Конфигурация приложения поступает из БД, запуск поддерживает пустое окружение.
 
+## Быстрая установка и обновление из репозитория (`install.sh`)
+
+Установка одной командой из GitHub (клонирует `https://github.com/aligorov/trassir_mcp.git` и поднимает Docker-стек):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aligorov/trassir_mcp/main/install.sh | bash -s -- --install-deps
+```
+
+С одновременным импортом сохранённого бэкапа настроек:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aligorov/trassir_mcp/main/install.sh | bash -s -- --install-deps --import trassir-backup.json
+```
+
+Обновление существующей установки (подтягивает `main` и пересобирает без потери базы данных):
+
+```sh
+~/trassir_mcp/install.sh --update
+# или удалённо:
+curl -fsSL https://raw.githubusercontent.com/aligorov/trassir_mcp/main/install.sh | bash -s -- --update
+```
+
+Скрипт [install.sh](install.sh) поддерживает локальный запуск (`./install.sh`), режимы `--mode docker` (по умолчанию) и `--mode native` (`cargo build --release --locked` + PostgreSQL + `--systemd`), автоматическое создание первого суперадмина, обновление (`--update`) и удаление (`--uninstall`). Подробнее: `./install.sh --help`.
+
 ## Docker и веб-панель
 
 ```sh
