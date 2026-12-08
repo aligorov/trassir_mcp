@@ -17,8 +17,9 @@ USE_SYSTEMD=false
 CREATE_ADMIN=true
 
 ADMIN_PORT="${TRASSIR_ADMIN_PORT:-8765}"
+ADMIN_BIND="${TRASSIR_ADMIN_BIND:-0.0.0.0}"
 MCP_PORT="${TRASSIR_MCP_PORT:-8766}"
-MCP_BIND="${TRASSIR_MCP_BIND:-127.0.0.1}"
+MCP_BIND="${TRASSIR_MCP_BIND:-0.0.0.0}"
 PORTS_EXPLICIT=false
 ADMIN_USER="${TRASSIR_ADMIN_USER:-admin}"
 ADMIN_PASS="${TRASSIR_ADMIN_PASSWORD:-}"
@@ -81,9 +82,11 @@ usage() {
   --purge-data             Удалить данные БД при --uninstall (требует осторожности!)
 
 Порты и сеть:
-  --admin-port PORT        Порт веб-админки (по умолчанию: 8765, всегда слушает на 127.0.0.1)
+  --admin-port PORT        Порт веб-админки (по умолчанию: 8765)
+  --admin-bind IP          IP для публикации веб-админки (по умолчанию: 0.0.0.0; 127.0.0.1 только локально)
   --mcp-port PORT          Порт HTTP MCP / OpenAPI (по умолчанию: 8766)
-  --mcp-bind IP            IP для публикации порта HTTP MCP (по умолчанию: 127.0.0.1; 0.0.0.0 для сети)
+  --mcp-bind IP            IP для публикации порта HTTP MCP (по умолчанию: 0.0.0.0; 127.0.0.1 только локально)
+  --local-only             Опубликовать админку и MCP только на 127.0.0.1
 
 Первый администратор и бэкап настроек:
   --admin-user NAME        Логин суперадмина (по умолчанию: admin)
@@ -117,8 +120,10 @@ while [[ $# -gt 0 ]]; do
     --uninstall)       ACTION="uninstall"; shift ;;
     --purge-data)      PURGE_DATA=true; shift ;;
     --admin-port)      ADMIN_PORT="${2:?--admin-port требует порт}"; PORTS_EXPLICIT=true; shift 2 ;;
+    --admin-bind)      ADMIN_BIND="${2:?--admin-bind требует IP}"; PORTS_EXPLICIT=true; shift 2 ;;
     --mcp-port)        MCP_PORT="${2:?--mcp-port требует порт}"; PORTS_EXPLICIT=true; shift 2 ;;
     --mcp-bind)        MCP_BIND="${2:?--mcp-bind требует IP}"; PORTS_EXPLICIT=true; shift 2 ;;
+    --local-only)      ADMIN_BIND="127.0.0.1"; MCP_BIND="127.0.0.1"; PORTS_EXPLICIT=true; shift ;;
     --admin-user)      ADMIN_USER="${2:?--admin-user требует логин}"; shift 2 ;;
     --admin-password)  ADMIN_PASS="${2:?--admin-password требует пароль}"; shift 2 ;;
     --admin-role)      ADMIN_ROLE="${2:?--admin-role требует роль}"; shift 2 ;;
@@ -204,6 +209,7 @@ is_repo_root() {
 resolve_repo() {
   local script_src="${BASH_SOURCE[0]:-}"
   local script_dir=""
+  local remote_pipe=false
   if [[ -n "$script_src" && -e "$script_src" ]]; then
     script_dir="$(cd "$(dirname "$script_src")" && pwd)"
   fi
@@ -218,6 +224,7 @@ resolve_repo() {
     REPO_DIR="$(pwd)"
     info "Используется текущий каталог репозитория: $REPO_DIR"
   else
+    remote_pipe=true
     default_install_dir
     REPO_DIR="$INSTALL_DIR"
     if [[ "$ACTION" == "uninstall" && ! -d "$REPO_DIR" ]]; then
@@ -246,7 +253,7 @@ resolve_repo() {
     fi
   fi
 
-  if [[ "$ACTION" == "update" ]]; then
+  if [[ "$ACTION" == "update" || ( "$ACTION" == "install" && "$remote_pipe" == true ) ]]; then
     if [[ -d "$REPO_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
       if ! git -C "$REPO_DIR" remote get-url origin >/dev/null 2>&1; then
         warn "Remote 'origin' не настроен — пропускаем git pull и собираем из локальных файлов."
@@ -384,6 +391,7 @@ write_compose_env() {
   local env_file="$REPO_DIR/.env"
   cat > "$env_file" <<EOF
 COMPOSE_PROJECT_NAME=trassir_mcp
+TRASSIR_ADMIN_BIND=${ADMIN_BIND}
 TRASSIR_ADMIN_PORT=${ADMIN_PORT}
 TRASSIR_ADMIN_ORIGIN=http://127.0.0.1:${ADMIN_PORT}
 TRASSIR_MCP_BIND=${MCP_BIND}
@@ -404,7 +412,14 @@ install_docker() {
   docker compose version >/dev/null 2>&1 || die "Не найден плагин docker compose."
   docker info >/dev/null 2>&1 || die "Демон Docker не запущен. Запустите Docker и повторите попытку."
 
-  if [[ ! -f "$REPO_DIR/.env" || "$PORTS_EXPLICIT" == true ]]; then
+  if [[ ! -f "$REPO_DIR/.env" || "$PORTS_EXPLICIT" == true ]] || ! grep -q '^TRASSIR_ADMIN_BIND=' "$REPO_DIR/.env"; then
+    if [[ -f "$REPO_DIR/.env" && "$PORTS_EXPLICIT" == false ]]; then
+      local cur_ap cur_mp
+      cur_ap="$(grep '^TRASSIR_ADMIN_PORT=' "$REPO_DIR/.env" | cut -d= -f2 || true)"
+      cur_mp="$(grep '^TRASSIR_MCP_PORT=' "$REPO_DIR/.env" | cut -d= -f2 || true)"
+      [[ "$cur_ap" =~ ^[0-9]+$ ]] && ADMIN_PORT="$cur_ap"
+      [[ "$cur_mp" =~ ^[0-9]+$ ]] && MCP_PORT="$cur_mp"
+    fi
     write_compose_env
   fi
 
@@ -574,7 +589,7 @@ Requires=postgresql.service
 [Service]
 Type=simple
 User=trassir_admin
-ExecStart=${bin_path} admin serve --socket-dir ${sock_dir} --port ${PG_PORT} --listen 127.0.0.1:${ADMIN_PORT} --origin http://127.0.0.1:${ADMIN_PORT}
+ExecStart=${bin_path} admin serve --socket-dir ${sock_dir} --port ${PG_PORT} --listen ${ADMIN_BIND}:${ADMIN_PORT} --origin http://127.0.0.1:${ADMIN_PORT} --allow-any-host
 Restart=on-failure
 RestartSec=3
 
@@ -713,15 +728,34 @@ uninstall_all() {
   ok "Сервисы остановлены."
 }
 
+detect_host_ip() {
+  local ip=""
+  if command -v ip >/dev/null 2>&1; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
+  fi
+  if [[ -z "$ip" ]] && command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [[ -z "$ip" ]]; then
+    ip="127.0.0.1"
+  fi
+  echo "$ip"
+}
+
 print_summary() {
   local deployed_mode="$1"
   local bin_path="${2:-}"
+  local host_ip admin_host mcp_host
+  host_ip="$(detect_host_ip)"
+  admin_host="$([[ "$ADMIN_BIND" == "0.0.0.0" ]] && echo "$host_ip" || echo "$ADMIN_BIND")"
+  mcp_host="$([[ "$MCP_BIND" == "0.0.0.0" ]] && echo "$host_ip" || echo "$MCP_BIND")"
+
   printf '\n%s============================================================%s\n' "$C_GREEN" "$C_RESET"
   printf '%sTRASSIR MCP успешно установлен (%s)%s\n' "$C_BOLD" "$deployed_mode" "$C_RESET"
   printf 'Каталог:       %s\n' "$REPO_DIR"
-  printf 'Веб-админка:   http://127.0.0.1:%s/\n' "$ADMIN_PORT"
-  printf 'HTTP MCP:      http://%s:%s/mcp\n' "$([[ "$MCP_BIND" == "0.0.0.0" ]] && echo "<SERVER_IP>" || echo "$MCP_BIND")" "$MCP_PORT"
-  printf 'OpenAPI (RU):  http://127.0.0.1:%s/openapi.json\n' "$MCP_PORT"
+  printf 'Веб-админка:   http://%s:%s/\n' "$admin_host" "$ADMIN_PORT"
+  printf 'HTTP MCP:      http://%s:%s/mcp\n' "$mcp_host" "$MCP_PORT"
+  printf 'OpenAPI (RU):  http://%s:%s/openapi.json\n' "$mcp_host" "$MCP_PORT"
   if [[ "$CREATE_ADMIN" == true ]]; then
     printf 'Логин админа:  %s (%s)\n' "$ADMIN_USER" "$ADMIN_ROLE"
     if [[ -n "$GENERATED_PASS" ]]; then
@@ -730,6 +764,11 @@ print_summary() {
   fi
   if [[ -n "${CLI_BACKUP_TOKEN:-}" ]]; then
     printf 'CLI-токен:     %s\n' "$CLI_BACKUP_TOKEN"
+  fi
+  if [[ "$OS_NAME" == "Linux" ]] && command -v ufw >/dev/null 2>&1; then
+    if ufw status 2>/dev/null | grep -qi 'Status: active'; then
+      warn "Обнаружен активный UFW. Если порты недоступны из сети, откройте: ufw allow ${ADMIN_PORT}/tcp && ufw allow ${MCP_PORT}/tcp"
+    fi
   fi
   if [[ "$deployed_mode" == "docker" ]]; then
     cat <<EOF
@@ -744,7 +783,7 @@ EOF
     cat <<EOF
 
 Бинарник: ${bin_path}
-Запуск админки:  ${bin_path} admin serve --socket-dir ${PG_SOCKET_DIR} --port ${PG_PORT} --listen 127.0.0.1:${ADMIN_PORT} --origin http://127.0.0.1:${ADMIN_PORT}
+Запуск админки:  ${bin_path} admin serve --socket-dir ${PG_SOCKET_DIR} --port ${PG_PORT} --listen ${ADMIN_BIND}:${ADMIN_PORT} --origin http://127.0.0.1:${ADMIN_PORT} --allow-any-host
 Запуск HTTP MCP: ${bin_path} serve --socket-dir ${PG_SOCKET_DIR} --port ${PG_PORT} --listen ${MCP_BIND}:${MCP_PORT} --allow-any-host
 EOF
   fi

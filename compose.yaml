@@ -43,8 +43,9 @@ services:
         "0.0.0.0:8765",
         "--origin",
         "${TRASSIR_ADMIN_ORIGIN:-http://127.0.0.1:8765}",
+        "--allow-any-host",
       ]
-    ports: ["127.0.0.1:${TRASSIR_ADMIN_PORT:-8765}:8765"]
+    ports: ["${TRASSIR_ADMIN_BIND:-0.0.0.0}:${TRASSIR_ADMIN_PORT:-8765}:8765"]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "nc", "-w", "1", "-z", "127.0.0.1", "8765"]
@@ -56,7 +57,7 @@ services:
     <<: *app
     user: trassir_mcp
     command: ["serve", "--socket-dir", "/var/run/postgresql", "--listen", "0.0.0.0:8766", "--allow-any-host"]
-    ports: ["${TRASSIR_MCP_BIND:-127.0.0.1}:${TRASSIR_MCP_PORT:-8766}:8766"]
+    ports: ["${TRASSIR_MCP_BIND:-0.0.0.0}:${TRASSIR_MCP_PORT:-8766}:8766"]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "nc", "-w", "1", "-z", "127.0.0.1", "8766"]

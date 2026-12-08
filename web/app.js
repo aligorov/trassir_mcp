@@ -240,6 +240,9 @@ async function enterDashboard(principal) {
   byId("own-password-panel").hidden = principal.auth_type !== "session";
   byId("nav-admins").hidden = !isSuperadmin() && principal.auth_type !== "session";
   byId("nav-backup").hidden = !canWrite();
+  const hostNow = window.location.hostname || "127.0.0.1";
+  if (byId("tok-banner-http")) byId("tok-banner-http").textContent = "http://" + hostNow + ":8766/mcp";
+  if (byId("tok-banner-oa")) byId("tok-banner-oa").textContent = "http://" + hostNow + ":8766/openapi.json";
 
   await loadOperationsCatalog();
   await switchTab("servers");
@@ -685,11 +688,12 @@ function openTokenEditor(tok = null) {
 function showRevealedSecret(title, rawToken) {
   byId("secret-dialog-title").textContent = title;
   byId("secret-raw-token").textContent = rawToken;
+  const mcpHost = window.location.hostname || "127.0.0.1";
   byId("secret-http-snippet").textContent = JSON.stringify(
     {
       mcpServers: {
         trassir: {
-          url: "http://127.0.0.1:8766/mcp",
+          url: "http://" + mcpHost + ":8766/mcp",
           headers: { Authorization: "Bearer " + rawToken },
         },
       },
@@ -698,7 +702,7 @@ function showRevealedSecret(title, rawToken) {
     2
   );
   byId("secret-curl-snippet").textContent =
-    `curl -s -X POST http://127.0.0.1:8766/tools/server_list \\\n  -H "Authorization: Bearer ${rawToken}" \\\n  -H "Content-Type: application/json" -d '{}'`;
+    `curl -s -X POST http://${mcpHost}:8766/tools/server_list \\\n  -H "Authorization: Bearer ${rawToken}" \\\n  -H "Content-Type: application/json" -d '{}'`;
   secretDialog.showModal();
 }
 

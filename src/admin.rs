@@ -44,7 +44,7 @@ const TOKEN_BYTES: usize = 32;
 pub(crate) const SESSION_TOKEN_PREFIX: &str = "adm_";
 const PBKDF2_ITERS: usize = 100_000;
 const CSP: &str = "default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'";
-const HELP: &str = "trassir_mcp admin serve [--socket-dir DIR] [--port PG_PORT] [--listen ADDR] [--origin URL]\n\
+const HELP: &str = "trassir_mcp admin serve [--socket-dir DIR] [--port PG_PORT] [--listen ADDR] [--origin URL] [--allow-any-host]\n\
     trassir_mcp admin token [--socket-dir DIR] [--port PG_PORT]\n\
     trassir_mcp admin user --username NAME (--password PASS | --password-env VAR) [--display-name LABEL] [--role superadmin|admin|viewer] [--disabled]\n\
     trassir_mcp admin export [--socket-dir DIR] [--port PG_PORT] [--include-secrets] [--out FILE]\n\
@@ -56,6 +56,7 @@ pub(crate) struct Panel {
     pub db: ConfigDb,
     pub host: String,
     pub origin: String,
+    pub allow_any_host: bool,
     pub last_check: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -226,11 +227,16 @@ pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
     let mut port = None;
     let mut listen = None;
     let mut origin = None;
+    let mut allow_any_host = false;
     while let Some(flag) = args.next() {
+        let flag = flag.to_str();
+        if flag == Some("--allow-any-host") && !token {
+            allow_any_host = true;
+            continue;
+        }
         let Some(value) = args.next() else {
             bail!("Missing value for admin option");
         };
-        let flag = flag.to_str();
         match flag {
             Some("--socket-dir") if socket_dir.is_none() => {
                 socket_dir = Some(PathBuf::from(value));
@@ -274,7 +280,16 @@ pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
 
     let listen = listen.unwrap_or_else(|| DEFAULT_LISTEN.parse().expect("valid default address"));
     ensure!(listen.port() != 0, "Admin listen port must be nonzero");
-    let (origin, host) = browser_origin(origin.as_deref().unwrap_or(DEFAULT_ORIGIN))?;
+    let (origin, host) = if allow_any_host {
+        if let Some(ref raw) = origin {
+            parse_origin_authority(raw, false)?
+        } else {
+            let fallback = format!("http://{listen}");
+            (fallback, listen.to_string())
+        }
+    } else {
+        browser_origin(origin.as_deref().unwrap_or(DEFAULT_ORIGIN))?
+    };
     database(&db, |client| async move {
         client
             .query_one("SELECT mcp_admin.token_matches(NULL)", &[])
@@ -285,7 +300,7 @@ pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
     let listener = TcpListener::bind(listen)
         .await
         .context("Cannot bind admin HTTP address")?;
-    eprintln!("TRASSIR MCP admin panel: {origin}");
+    eprintln!("TRASSIR MCP admin panel: {origin} (allow_any_host={allow_any_host})");
     admin_routes::spawn_vms_telegram_poller(db.clone());
     axum::serve(
         listener,
@@ -293,6 +308,7 @@ pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
             db,
             host,
             origin,
+            allow_any_host,
             last_check: Arc::default(),
         }),
     )
@@ -483,20 +499,36 @@ fn parse_option<T: std::str::FromStr>(value: OsString, description: &str) -> Res
 }
 
 fn browser_origin(input: &str) -> Result<(String, String)> {
+    parse_origin_authority(input, true)
+}
+
+fn parse_origin_authority(input: &str, require_loopback: bool) -> Result<(String, String)> {
     let url = Url::parse(input).map_err(|_| anyhow::anyhow!("Invalid browser origin"))?;
-    ensure!(
+    let scheme_ok = if require_loopback {
         url.scheme() == "http"
-            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    } else {
+        matches!(url.scheme(), "http" | "https")
+    };
+    let host_ok =
+        !require_loopback || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    ensure!(
+        scheme_ok
+            && host_ok
+            && url.host_str().is_some()
             && url.port() != Some(0)
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none()
             && url.path() == "/",
-        "Admin browser origin must be a local HTTP origin"
+        "Admin browser origin must be a valid local or configured origin"
     );
     let origin = url.origin().ascii_serialization();
-    let authority = origin.trim_start_matches("http://").to_owned();
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or(&origin)
+        .to_owned();
     Ok((origin, authority))
 }
 
@@ -621,21 +653,44 @@ fn router(panel: Panel) -> Router {
         .with_state(panel)
 }
 
+fn is_valid_host_header(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && !host
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+}
+
+fn guard_allows(panel: &Panel, host_hdr: Option<&str>, origin_hdr: Option<&str>) -> bool {
+    let Some(host) = host_hdr.map(str::trim).filter(|h| is_valid_host_header(h)) else {
+        return false;
+    };
+    if !panel.allow_any_host {
+        return host.eq_ignore_ascii_case(&panel.host)
+            && origin_hdr.is_none_or(|o| o.as_bytes() == panel.origin.as_bytes());
+    }
+    match origin_hdr {
+        None => true,
+        Some(raw) => {
+            if raw.as_bytes() == panel.origin.as_bytes() {
+                return true;
+            }
+            parse_origin_authority(raw, false)
+                .is_ok_and(|(_, authority)| authority.eq_ignore_ascii_case(host))
+        }
+    }
+}
+
 async fn browser_guard(State(panel): State<Panel>, request: Request, next: Next) -> Response {
     let headers = request.headers();
-    let expected_host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|host| host.eq_ignore_ascii_case(&panel.host));
-    let expected_origin = headers
-        .get(header::ORIGIN)
-        .is_none_or(|value| value.as_bytes() == panel.origin.as_bytes());
-    let mut response = if expected_host && expected_origin {
+    let host_hdr = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let origin_hdr = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let mut response = if guard_allows(&panel, host_hdr, origin_hdr) {
         next.run(request).await
     } else {
         ApiError(
             StatusCode::FORBIDDEN,
-            "Откройте панель по указанному локальному адресу.",
+            "Откройте панель по разрешённому адресу (проверьте заголовок Host/Origin).",
         )
         .into_response()
     };
@@ -776,14 +831,38 @@ async fn list_operations() -> Json<Value> {
     Json(json!({ "operations": ops }))
 }
 
-async fn get_admin_openapi(State(panel): State<Panel>) -> Json<Value> {
-    Json(build_admin_openapi_spec(&panel.origin))
+async fn get_admin_openapi(State(panel): State<Panel>, headers: HeaderMap) -> Json<Value> {
+    let origin = if panel.allow_any_host {
+        headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .filter(|h| is_valid_host_header(h))
+            .map(|h| format!("http://{h}"))
+            .unwrap_or_else(|| panel.origin.clone())
+    } else {
+        panel.origin.clone()
+    };
+    Json(build_admin_openapi_spec(&origin))
 }
 
-async fn get_mcp_openapi() -> Json<Value> {
-    Json(TrassirMcpServer::all_tools_openapi_spec(Some(
-        "http://127.0.0.1:8766",
-    )))
+async fn get_mcp_openapi(headers: HeaderMap) -> Json<Value> {
+    let mcp_origin = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| is_valid_host_header(h))
+        .map(|h| {
+            let host_only = if h.starts_with('[') {
+                h.split(']')
+                    .next()
+                    .map(|p| format!("{p}]"))
+                    .unwrap_or_else(|| h.to_owned())
+            } else {
+                h.split(':').next().unwrap_or(h).to_owned()
+            };
+            format!("http://{host_only}:8766")
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:8766".to_owned());
+    Json(TrassirMcpServer::all_tools_openapi_spec(Some(&mcp_origin)))
 }
 
 #[derive(Serialize)]
@@ -1092,5 +1171,44 @@ mod tests {
         assert!(!verify_password("WrongPass123!", &hash));
         assert!(!verify_password("StrongPass123!", "invalid-format"));
         assert!(hash_password("short").is_err());
+    }
+
+    #[test]
+    fn browser_guard_enforces_loopback_or_same_origin_for_remote_hosts() {
+        let db = ConfigDb::local();
+        let strict = Panel {
+            db: db.clone(),
+            host: "127.0.0.1:8765".into(),
+            origin: "http://127.0.0.1:8765".into(),
+            allow_any_host: false,
+            last_check: Arc::default(),
+        };
+        assert!(guard_allows(
+            &strict,
+            Some("127.0.0.1:8765"),
+            Some("http://127.0.0.1:8765")
+        ));
+        assert!(!guard_allows(
+            &strict,
+            Some("10.10.21.8:8765"),
+            Some("http://10.10.21.8:8765")
+        ));
+
+        let remote = Panel {
+            allow_any_host: true,
+            ..strict
+        };
+        assert!(guard_allows(&remote, Some("10.10.21.8:8765"), None));
+        assert!(guard_allows(
+            &remote,
+            Some("10.10.21.8:8765"),
+            Some("http://10.10.21.8:8765")
+        ));
+        assert!(!guard_allows(
+            &remote,
+            Some("10.10.21.8:8765"),
+            Some("http://evil.example:8765")
+        ));
+        assert!(!guard_allows(&remote, Some("10.10.21.8:8765/bad"), None));
     }
 }
